@@ -1,0 +1,109 @@
+[desktop/interface]
+accent-color='blue'
+color-scheme='default'
+cursor-size=32
+cursor-theme='AnyaCursor'
+document-font-name='Microsoft YaHei UI 10.5'
+enable-animations=true
+font-antialiasing='rgba'
+font-hinting='slight'
+font-name='Microsoft YaHei UI 10.5'
+font-rgba-order='rgb'
+gtk-theme='adw-gtk3-dark'
+icon-theme='Papirus-Dark'
+monospace-font-name='Consolas 11'
+text-scaling-factor=1.0
+
+[desktop/wm/preferences]
+button-layout=':minimize,maximize,close'
+titlebar-font='Microsoft YaHei UI Bold 10.5'
+
+[shell]
+disabled-extensions=@as []
+enabled-extensions=['ding@rastersoft.com', 'ubuntu-dock@ubuntu.com', 'tiling-assistant@ubuntu.com', 'clipboard-indicator@tudmotu.com', 'monitor@astraext.github.io', 'user-theme@gnome-shell-extensions.gcampax.github.com', 'compiz-alike-magic-lamp-effect@hermes83.github.com', 'rounded-window-corners@fxgn', 'burn-my-windows@schneegans.github.com', 'just-perfection-desktop@just-perfection', 'kimpanel@kde.org', 'blur-my-shell@aunetx']
+
+[shell/extensions/astra-monitor]
+gpu-indicators-order='["icon","activity bar","activity graph","activity percentage","memory bar","memory graph","memory percentage","memory value"]'
+headers-height=0
+headers-height-override=0
+memory-indicators-order='["icon","bar","graph","percentage","value","free"]'
+monitors-order='["processor","gpu","memory","storage","network","sensors"]'
+network-indicators-order='["icon","IO bar","IO graph","IO speed"]'
+processor-indicators-order='["icon","bar","graph","percentage","frequency"]'
+processor-menu-gpu-color=''
+profiles='{"default":{"panel-margin-left":0,"sensors-header-tooltip-sensor2-digits":-1,"memory-update":3,"gpu-header-memory-graph-color1":"rgba(29,172,214,1.0)","panel-box":"right","memory-header-show":true,"network-header-tooltip-io":true,"processor-header-bars-color2":"rgba(214,29,29,1.0)","processor-header-icon-size":18,"storage-source-storage-io":"auto","sensors-header-tooltip-sensor4-name":"","storage-header-icon-color":"","network-source-public-ipv4":"https://api.ipify.org","storage-header-io-graph-color2":"rgba(214,29,29,1.0)","storage-header-io":false,"processor-menu-top-processes-percentage-core":true,"sensors-header-sensor1":"\\"\\"","processor-header-graph":true,"storage-header-graph-width":30,"network-header-bars":false,"processor-source-load-avg":"auto","network-menu-arrow-color1":"rgba(29,172,214,1.0)","network-source-top-processes":"auto","gpu-header-icon":true,"processor-menu-graph-breakdown":true,"storage-ignored":"\\"[]\\"","sensors-header-icon-custom":"","sensors-header-sensor2":"\\"\\"","network-header-icon-alert-color":"rgba(235, 64, 52, 1)","memory-header-tooltip-free":false,"storage-header-io-figures":2,"network-menu-arrow-color2":"rgba(214,29,29,1.0)","sensors-header-tooltip-sensor3-name":"","network-source-public-ipv6":"https://api6.ipify.org","monitors-order":"\\"\\"","network-header-graph":true,"network-indicators-order":"\\"\\"","memory-header-percentage":false,"gpu-data":"[]","storage-header-bars":true,"processor-header-tooltip":true,"storage-io-unit":"kB/s","memory-header-graph-width":30,"processor-header-graph-color1":"rgba(29,172,214,1.0)","memory-menu-swap-color":"rgba(29,172,214,1.0)","gpu-header-icon-custom":"","gpu-header-icon-size":18,"panel-margin-right":0,"processor-header-frequency":false,"processor-header-graph-breakdown":true,"sensors-header-tooltip-sensor3-digits":-1,"processor-source-cpu-usage":"auto","memory-header-value-figures":3,"compact-mode":false,"processor-header-frequency-mode":"average","panel-box-order":0,"compact-mode-compact-icon-custom":"","network-header-graph-width":30,"gpu-header-tooltip":true,"sensors-header-icon":true,"gpu-header-activity-percentage-icon-alert-threshold":0,"sensors-header-sensor2-digits":-1,"processor-header-graph-color2":"rgba(214,29,29,1.0)","sensors-header-icon-alert-color":"rgba(235, 64, 52, 1)","sensors-header-tooltip-sensor5-digits":-1,"gpu-header-tooltip-memory-value":true,"processor-header-bars":false,"gpu-header-tooltip-memory-percentage":true,"gpu-header-memory-bar-color1":"rgba(29,172,214,1.0)","sensors-header-tooltip-sensor1":"\\"\\"","sensors-header-tooltip-sensor1-digits":-1,"storage-header-free-figures":3,"processor-header-percentage-core":false,"sensors-header-tooltip-sensor2-name":"","network-source-network-io":"auto","memory-header-bars":true,"processor-header-percentage":false,"processor-header-frequency-figures":3,"sensors-update":3,"memory-header-graph-color1":"rgba(29,172,214,1.0)","compact-mode-activation":"both","storage-header-icon-size":18,"sensors-header-tooltip-sensor1-name":"","sensors-header-icon-size":18,"sensors-header-icon-color":"","explicit-zero":false,"sensors-source":"auto","storage-header-io-graph-color1":"rgba(29,172,214,1.0)","storage-header-io-threshold":0,"sensors-header-tooltip-sensor2":"\\"\\"","compact-mode-expanded-icon-custom":"","memory-header-graph-color2":"rgba(29,172,214,0.3)","processor-header-icon-alert-color":"rgba(235, 64, 52, 1)","processor-header-tooltip-percentage":true,"gpu-header-show":false,"network-update":1.5,"sensors-header-tooltip-sensor3":"\\"\\"","sensors-ignored-attribute-regex":"","memory-header-icon-custom":"","storage-header-tooltip-io":true,"storage-header-percentage-icon-alert-threshold":0,"sensors-header-tooltip-sensor4":"\\"\\"","storage-header-percentage":false,"sensors-temperature-unit":"celsius","storage-header-icon-alert-color":"rgba(235, 64, 52, 1)","storage-header-free-icon-alert-threshold":0,"memory-source-top-processes":"auto","storage-header-value-figures":3,"storage-header-io-bars-color1":"rgba(29,172,214,1.0)","storage-menu-arrow-color1":"rgba(29,172,214,1.0)","gpu-header-tooltip-activity-percentage":true,"network-header-icon-custom":"","processor-header-graph-width":30,"network-header-icon":true,"storage-menu-arrow-color2":"rgba(214,29,29,1.0)","sensors-header-sensor2-layout":"vertical","sensors-header-tooltip-sensor5":"\\"\\"","memory-header-bars-breakdown":true,"sensors-header-show":false,"sensors-header-tooltip":false,"storage-header-tooltip":true,"processor-header-bars-core":false,"storage-indicators-order":"\\"\\"","processor-menu-bars-breakdown":true,"storage-header-io-bars-color2":"rgba(214,29,29,1.0)","network-io-unit":"kB/s","storage-header-icon":true,"gpu-header-activity-graph-color1":"rgba(29,172,214,1.0)","memory-unit":"kB-KB","processor-menu-core-bars-breakdown":true,"sensors-header-sensor2-show":false,"network-header-tooltip":true,"storage-header-tooltip-free":true,"storage-header-bars-color1":"rgba(29,172,214,1.0)","theme-style":"dark","storage-source-storage-usage":"auto","network-header-io":false,"storage-header-tooltip-value":false,"storage-main":"[default]","memory-header-tooltip-percentage":true,"memory-indicators-order":"\\"\\"","memory-source-memory-usage":"auto","memory-header-graph-breakdown":false,"memory-header-tooltip-value":true,"memory-menu-graph-breakdown":true,"sensors-indicators-order":"\\"\\"","compact-mode-start-expanded":false,"startup-delay":2,"memory-header-percentage-icon-alert-threshold":0,"sensors-header-sensor1-show":false,"network-ignored-regex":"","storage-update":3,"memory-header-value":false,"network-header-io-graph-color1":"rgba(29,172,214,1.0)","gpu-header-memory-bar":true,"memory-used":"total-free-buffers-cached","memory-header-bars-color1":"rgba(29,172,214,1.0)","gpu-header-memory-graph-width":30,"gpu-header-memory-graph":false,"sensors-ignored-category-regex":"","headers-font-family":"","memory-header-icon":true,"memory-header-bars-color2":"rgba(29,172,214,0.3)","network-header-io-graph-color2":"rgba(214,29,29,1.0)","processor-gpu":true,"network-header-icon-color":"","storage-header-value":false,"gpu-header-icon-alert-color":"rgba(235, 64, 52, 1)","processor-header-icon":true,"headers-font-size":0,"network-header-io-figures":2,"network-header-show":true,"sensors-ignored-regex":"","network-header-io-bars-color1":"rgba(29,172,214,1.0)","processor-update":1.5,"network-source-wireless":"auto","processor-indicators-order":"\\"\\"","storage-header-icon-custom":"","gpu-header-activity-bar":true,"gpu-header-activity-bar-color1":"rgba(29,172,214,1.0)","shell-bar-position":"top","network-ignored":"\\"[]\\"","network-header-io-bars-color2":"rgba(214,29,29,1.0)","memory-header-icon-color":"","sensors-header-sensor1-digits":-1,"storage-header-io-layout":"vertical","memory-header-icon-size":18,"network-header-io-threshold":0,"storage-header-show":true,"sensors-header-tooltip-sensor4-digits":-1,"processor-header-percentage-icon-alert-threshold":0,"memory-header-tooltip":true,"headers-height-override":0,"memory-header-graph":false,"network-header-icon-size":18,"gpu-header-icon-color":"","memory-header-free-figures":3,"processor-header-bars-breakdown":true,"gpu-header-activity-graph":false,"storage-header-io-bars":false,"memory-header-icon-alert-color":"rgba(235, 64, 52, 1)","storage-header-free":false,"processor-header-icon-custom":"","gpu-header-memory-percentage":false,"processor-header-tooltip-percentage-core":false,"processor-source-cpu-cores-usage":"auto","processor-source-top-processes":"auto","processor-header-icon-color":"","sensors-header-tooltip-sensor5-name":"","gpu-header-activity-graph-width":30,"gpu-header-activity-percentage":false,"gpu-indicators-order":"\\"\\"","network-header-io-layout":"vertical","gpu-update":2,"gpu-header-memory-percentage-icon-alert-threshold":0,"processor-header-bars-color1":"rgba(29,172,214,1.0)","processor-header-show":true,"storage-header-graph":false,"memory-header-free-icon-alert-threshold":0,"storage-ignored-regex":"","storage-menu-device-color":"rgba(29,172,214,1.0)","storage-header-tooltip-percentage":true,"memory-header-free":false,"storage-source-top-processes":"auto"}}'
+sensors-indicators-order='["icon","value"]'
+storage-indicators-order='["icon","bar","percentage","value","free","IO bar","IO graph","IO speed"]'
+
+[shell/extensions/blur-my-shell]
+pipelines={'pipeline_default': {'name': <'Default'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_000000000000'>, 'params': <{'unscaled_radius': <30>, 'brightness': <0.59999999999999998>}>}>]>}, 'pipeline_default_light': {'name': <'Default (Light mode)'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_default_light_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <1>}>}>, <{'type': <'color'>, 'id': <'effect_default_light_color'>, 'params': <{'color': <(1.0, 1.0, 1.0, 0.5)>, 'blend_mode': <0>}>}>]>}, 'pipeline_dock': {'name': <'Dock'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_dock_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <0.59999999999999998>}>}>, <{'type': <'color'>, 'id': <'effect_dock_color'>, 'params': <{'color': <(0.12, 0.12, 0.13, 0.5)>}>}>]>}, 'pipeline_dock_light': {'name': <'Dock (Light mode)'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_dock_light_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <1>}>}>, <{'type': <'color'>, 'id': <'effect_dock_light_color'>, 'params': <{'color': <(1.0, 1.0, 1.0, 0.65000000000000002)>}>}>]>}, 'pipeline_backdrop': {'name': <'Backdrop'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_backdrop_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <1>}>}>]>}, 'pipeline_liquid_glass': {'name': <'Liquid Glass'>, 'effects': <[<{'type': <'luminosity'>, 'id': <'effect_liquid_glass_luminosity'>, 'params': <{'saturation_multiplicator': <1.1000000000000001>}>}>, <{'type': <'refraction'>, 'id': <'effect_liquid_glass_refraction'>, 'params': <{'tint': <0>}>}>, <{'type': <'noise'>, 'id': <'effect_liquid_glass_noise'>, 'params': <{'noise': <0.10000000000000001>}>}>]>}, 'pipeline_vapor_glass': {'name': <'Vapor Glass'>, 'effects': <[<{'type': <'luminosity'>, 'id': <'effect_vapor_glass_luminosity'>, 'params': <{'saturation_multiplicator': <1.1000000000000001>}>}>, <{'type': <'wave'>, 'id': <'effect_vapor_glass_wave'>}>, <{'type': <'refraction'>, 'id': <'effect_vapor_glass_refraction'>, 'params': <{'tint': <0>}>}>, <{'type': <'noise'>, 'id': <'effect_vapor_glass_noise'>, 'params': <{'noise': <0.10000000000000001>}>}>]>}, 'pipeline_classic_light_background': {'name': <'Classic Light Background'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_classic_light_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <0.59999999999999998>}>}>, <{'type': <'color'>, 'id': <'effect_classic_light_color'>, 'params': <{'color': <(1.0, 1.0, 1.0, 0.25)>, 'blend_mode': <17>}>}>]>}, 'pipeline_classic_dark_background': {'name': <'Classic Dark Background'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_classic_dark_blur'>, 'params': <{'unscaled_radius': <30>, 'brightness': <0.59999999999999998>}>}>, <{'type': <'color'>, 'id': <'effect_classic_dark_color'>, 'params': <{'color': <(0.40000000000000002, 0.40000000000000002, 0.40000000000000002, 0.34999999999999998)>, 'blend_mode': <17>}>}>]>}, 'pipeline_liquid_glass_menu': {'name': <'Liquid Glass (Menu)'>, 'effects': <[<{'type': <'luminosity'>, 'id': <'effect_lg_menu_luminosity'>, 'params': <{'saturation_multiplicator': <1.1799999999999999>}>}>, <{'type': <'refraction'>, 'id': <'effect_lg_menu_refraction'>, 'params': <{'strength': <0.84999999999999998>, 'blur_radius': <14.0>, 'edge_size': <28.0>, 'rim_width': <4.7999999999999998>, 'rgb_fringing': <0.12>, 'gloss': <1.0>, 'fresnel_width': <1.6000000000000001>, 'specular_strength': <0.14000000000000001>, 'edge_shadow': <0.55000000000000004>, 'edge_glow': <0.55000000000000004>, 'tint': <0.17999999999999999>, 'tint_color': <(0.10000000000000001, 0.12, 0.17999999999999999, 1.0)>}>}>, <{'type': <'noise'>, 'id': <'effect_lg_menu_noise'>, 'params': <{'noise': <0.040000000000000001>}>}>]>}, 'pipeline_liquid_glass_dock': {'name': <'Liquid Glass (Dock)'>, 'effects': <[<{'type': <'luminosity'>, 'id': <'effect_lg_dock_luminosity'>, 'params': <{'saturation_multiplicator': <1.25>}>}>, <{'type': <'refraction'>, 'id': <'effect_lg_dock_refraction'>, 'params': <{'strength': <1.0>, 'blur_radius': <12.0>, 'edge_size': <42.0>, 'reach': <16.0>, 'rim_width': <3.0>, 'falloff': <1.6000000000000001>, 'rgb_fringing': <0.22>, 'gloss': <1.0>, 'fresnel_angle': <0.0>, 'fresnel_two_sided': <true>, 'fresnel_width': <2.3999999999999999>, 'specular_strength': <0.28000000000000003>, 'edge_shadow': <0.45000000000000001>, 'edge_glow': <0.80000000000000004>, 'shadow': <0.41999999999999998>, 'tint': <0.20000000000000001>, 'tint_color': <(0.20000000000000001, 0.29999999999999999, 0.52000000000000002, 1.0)>}>}>, <{'type': <'noise'>, 'id': <'effect_lg_dock_noise'>, 'params': <{'noise': <0.040000000000000001>}>}>]>}}
+settings-version=15
+
+[shell/extensions/blur-my-shell/dash-to-dock]
+blur=true
+override-background=true
+pipeline='pipeline_liquid_glass_dock'
+pipeline-auto-mode=false
+show-border=false
+static-blur=false
+style-dash-to-dock=2
+unblur-in-overview=false
+
+[shell/extensions/blur-my-shell/overview]
+override-overview-component-style=true
+style-components=3
+
+[shell/extensions/blur-my-shell/panel]
+blur=false
+contrast-panel=false
+
+[shell/extensions/blur-my-shell/popup]
+blur=true
+blur-calendar=true
+blur-menus=true
+blur-notifications=true
+blur-osds=true
+blur-quick-settings=true
+blur-submenus=true
+override-background=true
+pipeline='pipeline_liquid_glass_menu'
+pipeline-auto-mode=false
+preserve-shell-theme=true
+show-border=true
+show-shadow=true
+static-blur=false
+
+[shell/extensions/burn-my-windows]
+active-profile='__HOME__/.config/burn-my-windows/profiles/default.conf'
+last-extension-version=49
+
+[shell/extensions/dash-to-dock]
+autohide=true
+background-opacity=0.16
+click-action='minimize'
+custom-theme-shrink=false
+dash-max-icon-size=46
+dock-fixed=false
+dock-position='BOTTOM'
+extend-height=false
+intellihide=true
+intellihide-mode='MAXIMIZED_WINDOWS'
+running-indicator-style='DOTS'
+show-mounts=false
+show-trash=true
+transparency-mode='DEFAULT'
+
+[shell/extensions/kimpanel]
+font='Noto Sans CJK SC 11.5'
+vertical=false
+
+[shell/extensions/ncom/github/hermes83/compiz-alike-magic-lamp-effect]
+duration=360.0
+
+[shell/extensions/rounded-window-corners-reborn]
+blacklist=['wechat', 'WeChatAppEx', 'bilibili', 'qqmusic']
+debug-mode=false
+settings-version=uint32 9
+
+[shell/extensions/user-theme]
+name='Marble-Capsule-Glass-dark'

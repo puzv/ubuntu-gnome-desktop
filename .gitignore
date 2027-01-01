@@ -1,0 +1,19 @@
+# Privacy / runtime user history (never commit)
+**/user.dict
+**/user.history
+**/cached_layouts
+**/clipboard-indicator*
+
+# Proprietary Windows font binaries (imported locally via bootstrap, never committed)
+**/*.ttc
+**/*.ttf
+**/*.otf
+
+# Backups, caches, and build/test artifacts
+**/*.bak
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+.DS_Store
+.tmp/

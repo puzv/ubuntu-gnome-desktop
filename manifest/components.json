@@ -1,0 +1,102 @@
+{
+  "project": "ubuntu-gnome-desktop",
+  "target": {
+    "os": "Ubuntu 26.04 LTS+",
+    "desktop": "GNOME Shell 50+",
+    "session": "Wayland"
+  },
+  "apt_packages": [
+    "gnome-tweaks",
+    "gnome-shell-extension-manager",
+    "gir1.2-gtop-2.0",
+    "lm-sensors",
+    "fcitx5",
+    "fcitx5-chinese-addons",
+    "fcitx5-config-qt",
+    "fcitx5-frontend-all",
+    "fcitx5-module-lua"
+  ],
+  "upstream": {
+    "adw_gtk3": {
+      "version": "v6.5",
+      "url": "https://github.com/lassekongo83/adw-gtk3/releases/download/v6.5/adw-gtk3v6.5.tar.xz",
+      "themes": [
+        "adw-gtk3",
+        "adw-gtk3-dark"
+      ]
+    },
+    "papirus_icons": {
+      "url": "https://codeload.github.com/PapirusDevelopmentTeam/papirus-icon-theme/tar.gz/refs/heads/master",
+      "themes": [
+        "Papirus",
+        "Papirus-Dark",
+        "Papirus-Light"
+      ]
+    },
+    "marble_shell": {
+      "repo": "https://github.com/imarkoff/Marble-shell-theme.git",
+      "flags": [
+        "--blue",
+        "--filled",
+        "--floating-panel"
+      ]
+    }
+  },
+  "extensions": [
+    {
+      "uuid": "blur-my-shell@aunetx",
+      "name": "Blur my Shell",
+      "has_overlay": false
+    },
+    {
+      "uuid": "clipboard-indicator@tudmotu.com",
+      "name": "Clipboard Indicator",
+      "has_overlay": false
+    },
+    {
+      "uuid": "monitor@astraext.github.io",
+      "name": "Astra Monitor",
+      "has_overlay": false
+    },
+    {
+      "uuid": "kimpanel@kde.org",
+      "name": "Input Method Panel",
+      "has_overlay": true
+    },
+    {
+      "uuid": "user-theme@gnome-shell-extensions.gcampax.github.com",
+      "name": "User Themes",
+      "has_overlay": false
+    },
+    {
+      "uuid": "compiz-alike-magic-lamp-effect@hermes83.github.com",
+      "name": "Compiz alike magic lamp effect",
+      "has_overlay": false
+    },
+    {
+      "uuid": "rounded-window-corners@fxgn",
+      "name": "Rounded Window Corners Reborn",
+      "has_overlay": false
+    },
+    {
+      "uuid": "burn-my-windows@schneegans.github.com",
+      "name": "Burn My Windows",
+      "has_overlay": false
+    },
+    {
+      "uuid": "just-perfection-desktop@just-perfection",
+      "name": "Just Perfection",
+      "has_overlay": false
+    }
+  ],
+  "windows_fonts": {
+    "dest_subdir": "windows",
+    "globs": [
+      "segoeui*.ttf",
+      "seguisb*.ttf",
+      "seguisym.ttf",
+      "msyh*.ttc",
+      "consola*.ttf"
+    ]
+  }
+}

@@ -1,0 +1,2046 @@
+#!/usr/bin/env python3
+"""desktopctl - Portable Ubuntu GNOME desktop configuration & migration CLI.
+
+Zero external dependencies (Python 3.12+ standard library only).
+Manages status inspection, unified drift diffs, live capture into Git,
+safe atomic-style application (including sandbox --target-home), new-machine
+bootstrap, and timestamped dconf rollback.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO_ROOT / "manifest" / "components.json"
+DCONF_TEMPLATE_PATH = REPO_ROOT / "dconf" / "gnome-desktop.dconf.in"
+CURSOR_ARCHIVE_PATH = REPO_ROOT / "assets" / "cursors" / "AnyaCursor.tar.xz"
+CURSOR_SHA256_PATH = REPO_ROOT / "assets" / "cursors" / "AnyaCursor.tar.xz.sha256"
+
+HOME_PLACEHOLDER = "__HOME__"
+
+ALLOWED_EXTENSION_DCONF_PREFIXES: tuple[str, ...] = (
+    "astra-monitor",
+    "blur-my-shell",
+    "burn-my-windows",
+    "dash-to-dock",
+    "just-perfection",
+    "kimpanel",
+    "ncom/github/hermes83/compiz-alike-magic-lamp-effect",
+    "rounded-window-corners-reborn",
+    "user-theme",
+)
+
+FORBIDDEN_FILENAMES: frozenset[str] = frozenset(
+    {"user.dict", "user.history", "cached_layouts"}
+)
+FORBIDDEN_SUFFIXES: frozenset[str] = frozenset(
+    {".bak", ".ttc", ".ttf", ".otf"}
+)
+
+DEFAULT_ADW_GTK3_URL = (
+    "https://github.com/lassekongo83/adw-gtk3/releases/download/v6.5/adw-gtk3v6.5.tar.xz"
+)
+DEFAULT_PAPIRUS_URL = (
+    "https://github.com/PapirusDevelopmentTeam/papirus-icon-theme/archive/refs/heads/master.tar.gz"
+)
+EGO_BASE_URL = "https://extensions.gnome.org"
+HTTP_USER_AGENT = "ubuntu-gnome-desktop-desktopctl/1.0"
+
+
+@dataclasses.dataclass(frozen=True)
+class FileMapping:
+    repo_rel: str
+    home_rel: str
+    mode: str = "plain"  # plain | template | normalize_home | executable
+    capture: bool = True
+    optional_in_live: bool = False
+
+
+TRACKED_FILES: tuple[FileMapping, ...] = (
+    FileMapping("configs/gtk/gtk-3.0/settings.ini", ".config/gtk-3.0/settings.ini"),
+    FileMapping("configs/gtk/gtk-4.0/settings.ini", ".config/gtk-4.0/settings.ini"),
+    FileMapping("configs/fontconfig/fonts.conf", ".config/fontconfig/fonts.conf"),
+    FileMapping(
+        "configs/environment.d/999-dev-path.conf",
+        ".config/environment.d/999-dev-path.conf",
+        mode="normalize_home",
+    ),
+    FileMapping(
+        "configs/environment.d/20-cursor-theme.conf",
+        ".config/environment.d/20-cursor-theme.conf",
+    ),
+    FileMapping(
+        "configs/environment.d/fcitx5.conf",
+        ".config/environment.d/fcitx5.conf",
+    ),
+    FileMapping(
+        "configs/burn-my-windows/profiles/default.conf",
+        ".config/burn-my-windows/profiles/default.conf",
+    ),
+    FileMapping("configs/fcitx5/config", ".config/fcitx5/config"),
+    FileMapping("configs/fcitx5/profile", ".config/fcitx5/profile"),
+    FileMapping("configs/fcitx5/conf/classicui.conf", ".config/fcitx5/conf/classicui.conf"),
+    FileMapping("configs/fcitx5/conf/pinyin.conf", ".config/fcitx5/conf/pinyin.conf"),
+    FileMapping(
+        "configs/fcitx5/conf/punctuation.conf", ".config/fcitx5/conf/punctuation.conf"
+    ),
+    FileMapping("configs/fcitx5/conf/chttrans.conf", ".config/fcitx5/conf/chttrans.conf"),
+    FileMapping(
+        "configs/fcitx5/conf/cloudpinyin.conf", ".config/fcitx5/conf/cloudpinyin.conf"
+    ),
+    FileMapping(
+        "configs/fcitx5/conf/notifications.conf",
+        ".config/fcitx5/conf/notifications.conf",
+    ),
+    FileMapping(
+        "configs/fcitx5/addon/caps-direct.conf",
+        ".local/share/fcitx5/addon/caps-direct.conf",
+    ),
+    FileMapping(
+        "configs/fcitx5/lua/caps-direct/main.lua",
+        ".local/share/fcitx5/lua/caps-direct/main.lua",
+    ),
+    FileMapping(
+        "configs/applications/wechat.desktop.in",
+        ".local/share/applications/wechat.desktop",
+        mode="template",
+    ),
+    FileMapping(
+        "scripts/bin/wechat-smart-launch",
+        ".local/bin/wechat-smart-launch",
+        mode="executable",
+        capture=True,
+    ),
+    FileMapping(
+        "scripts/bin/restore-gnome-default.sh",
+        ".local/bin/restore-gnome-default.sh",
+        mode="executable",
+        capture=False,
+    ),
+)
+
+TRACKED_DIRS: tuple[tuple[str, str], ...] = (
+    ("configs/fcitx5/themes/obsidian-slate", ".local/share/fcitx5/themes/obsidian-slate"),
+    ("configs/fcitx5/themes/porcelain-light", ".local/share/fcitx5/themes/porcelain-light"),
+    ("themes/Marble-Capsule-Glass-dark", ".local/share/themes/Marble-Capsule-Glass-dark"),
+    (
+        "themes/Marble-Capsule-Glass-light",
+        ".local/share/themes/Marble-Capsule-Glass-light",
+    ),
+)
+
+KIMPANEL_UUID = "kimpanel@kde.org"
+KIMPANEL_OVERLAY_FILES: tuple[str, ...] = ("panel.js", "stylesheet.css")
+
+MONITORS_REPO_REL = "configs/monitors/monitors.xml.example"
+MONITORS_HOME_REL = ".config/monitors.xml"
+GTK4_FORBIDDEN_CSS_REL = ".config/gtk-4.0/gtk.css"
+
+
+# ---------------------------------------------------------------------------
+# Environment & Subprocess Helpers
+# ---------------------------------------------------------------------------
+
+
+def dbus_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/bus"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    use_dbus: bool = False,
+    check: bool = False,
+    timeout: int | None = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        env=dbus_env() if use_dbus else None,
+        check=check,
+        timeout=timeout,
+    )
+
+
+def load_manifest() -> dict:
+    if not MANIFEST_PATH.is_file():
+        raise FileNotFoundError(f"Manifest not found: {MANIFEST_PATH}")
+    with MANIFEST_PATH.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def is_forbidden_name(path: Path) -> bool:
+    name = path.name
+    if name in FORBIDDEN_FILENAMES:
+        return True
+    lower = name.lower()
+    if any(lower.endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
+        return True
+    if name.endswith("~") or name.endswith(".tmp"):
+        return True
+    return False
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_sha256_file(path: Path) -> str:
+    content = path.read_text(encoding="utf-8").strip()
+    m = re.search(r"\b([0-9a-fA-F]{64})\b", content)
+    if not m:
+        raise ValueError(f"No valid SHA-256 digest found in {path}")
+    return m.group(1).lower()
+
+
+def verify_cursor_archive() -> tuple[bool, str]:
+    if not CURSOR_ARCHIVE_PATH.is_file():
+        return False, f"Missing cursor archive: {CURSOR_ARCHIVE_PATH}"
+    if not CURSOR_SHA256_PATH.is_file():
+        return False, f"Missing cursor checksum: {CURSOR_SHA256_PATH}"
+    expected = parse_sha256_file(CURSOR_SHA256_PATH)
+    actual = sha256_file(CURSOR_ARCHIVE_PATH)
+    if actual != expected:
+        return False, f"SHA-256 mismatch for {CURSOR_ARCHIVE_PATH.name}: {actual} != {expected}"
+    return True, actual
+
+
+# ---------------------------------------------------------------------------
+# Safe Archive Extraction Helpers
+# ---------------------------------------------------------------------------
+
+
+def validate_tar_members(tf: tarfile.TarFile, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    for member in tf.getmembers():
+        raw_name = member.name
+        if raw_name.startswith("/") or raw_name.startswith("\\"):
+            raise ValueError(f"Unsafe absolute tar member path: {raw_name}")
+        parts = Path(raw_name).parts
+        if ".." in parts:
+            raise ValueError(f"Unsafe tar traversal member path: {raw_name}")
+        target = (dest_resolved / raw_name).resolve()
+        try:
+            target.relative_to(dest_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Tar member escapes destination: {raw_name}") from exc
+        if member.issym() or member.islnk():
+            linkname = member.linkname
+            if linkname.startswith("/") or linkname.startswith("\\"):
+                raise ValueError(f"Unsafe absolute tar link: {raw_name} -> {linkname}")
+            base = target.parent if member.issym() else dest_resolved
+            link_target = (base / linkname).resolve()
+            try:
+                link_target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Tar link escapes destination: {raw_name} -> {linkname}"
+                ) from exc
+
+
+def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "r:*") as tf:
+        validate_tar_members(tf, dest_dir)
+        tf.extractall(dest_dir, filter="data")
+
+
+def safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if name.startswith("/") or name.startswith("\\"):
+                raise ValueError(f"Unsafe absolute zip member: {name}")
+            if ".." in Path(name).parts:
+                raise ValueError(f"Unsafe zip traversal member: {name}")
+            target = (dest_resolved / name).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Zip member escapes destination: {name}") from exc
+        zf.extractall(dest_dir)
+
+
+# ---------------------------------------------------------------------------
+# DConf Export / Scrub / Parse / Render
+# ---------------------------------------------------------------------------
+
+
+def parse_dconf_ini(text: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    current_sec: str | None = None
+    current_items: list[tuple[str, str]] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_sec is not None and current_items:
+                sections.append((current_sec, current_items))
+            current_sec = stripped[1:-1]
+            current_items = []
+        elif "=" in raw_line and current_sec is not None:
+            key, val = raw_line.split("=", 1)
+            current_items.append((key.strip(), val))
+    if current_sec is not None and current_items:
+        sections.append((current_sec, current_items))
+    return sections
+
+
+def format_dconf_ini(sections: list[tuple[str, list[tuple[str, str]]]]) -> str:
+    blocks: list[str] = []
+    for sec, items in sections:
+        if not items:
+            continue
+        lines = [f"[{sec}]"]
+        for k, v in sorted(items, key=lambda kv: kv[0]):
+            lines.append(f"{k}={v}")
+        blocks.append("\n".join(lines))
+    return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def _dconf_dump_path(path: str) -> str:
+    if not shutil.which("dconf"):
+        raise RuntimeError("`dconf` command not found in PATH")
+    res = run_cmd(["dconf", "dump", path], use_dbus=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"dconf dump {path} failed: {res.stderr.strip()}")
+    return res.stdout
+
+
+def _is_allowed_ext_section(subpath: str) -> bool:
+    return any(
+        subpath == prefix or subpath.startswith(prefix + "/")
+        for prefix in ALLOWED_EXTENSION_DCONF_PREFIXES
+    )
+
+
+def scrub_home_path(text: str, home: Path, replacement: str = HOME_PLACEHOLDER) -> str:
+    home_str = str(home.resolve())
+    if not home_str or home_str == "/":
+        return text
+    return text.replace(home_str, replacement)
+
+
+def render_home_template(text: str, target_home: Path) -> str:
+    return text.replace(HOME_PLACEHOLDER, str(target_home.resolve()))
+
+
+HARDWARE_EXCLUDED_DCONF_KEYS: set[tuple[str, str]] = {
+    ("astra-monitor", "storage-main"),
+}
+
+
+def export_live_dconf(live_home: Path | None = None) -> str:
+    """Export exact deterministic scoped /org/gnome/ sections scrubbed with __HOME__.
+
+    Always scrubs using the live session's real home directory (never a foreign
+    sandbox path) and strips machine-specific hardware identifiers.
+    """
+    scrub_home = (live_home if live_home is not None else Path.home()).resolve()
+    out_sections: list[tuple[str, list[tuple[str, str]]]] = []
+
+    def append_prefixed(dconf_root: str, prefix: str) -> None:
+        raw = _dconf_dump_path(dconf_root)
+        for sec, items in parse_dconf_ini(raw):
+            if not items:
+                continue
+            full_sec = prefix if sec == "/" else f"{prefix}/{sec}"
+            out_sections.append((full_sec, items))
+
+    # 1. [desktop/interface]
+    append_prefixed("/org/gnome/desktop/interface/", "desktop/interface")
+    # 2. [desktop/wm/preferences]
+    append_prefixed("/org/gnome/desktop/wm/preferences/", "desktop/wm/preferences")
+    # 3. [desktop/sound] (only if non-empty)
+    append_prefixed("/org/gnome/desktop/sound/", "desktop/sound")
+
+    # 4. [shell] with ONLY disabled-extensions and enabled-extensions
+    shell_raw = _dconf_dump_path("/org/gnome/shell/")
+    shell_root_kv: dict[str, str] = {}
+    for sec, items in parse_dconf_ini(shell_raw):
+        if sec == "/":
+            for k, v in items:
+                if k in ("disabled-extensions", "enabled-extensions"):
+                    shell_root_kv[k] = v
+            break
+    shell_items: list[tuple[str, str]] = [
+        ("disabled-extensions", shell_root_kv.get("disabled-extensions", "@as []"))
+    ]
+    if "enabled-extensions" in shell_root_kv:
+        shell_items.append(("enabled-extensions", shell_root_kv["enabled-extensions"]))
+    out_sections.append(("shell", shell_items))
+
+    # 5. Sorted extension sections under /org/gnome/shell/extensions/
+    ext_raw = _dconf_dump_path("/org/gnome/shell/extensions/")
+    ext_sections: list[tuple[str, list[tuple[str, str]]]] = []
+    for sec, items in parse_dconf_ini(ext_raw):
+        if items and _is_allowed_ext_section(sec):
+            filtered = [
+                (k, v)
+                for k, v in items
+                if (sec, k) not in HARDWARE_EXCLUDED_DCONF_KEYS
+            ]
+            if filtered:
+                ext_sections.append((sec, filtered))
+    ext_sections.sort(key=lambda pair: pair[0])
+    for sec, items in ext_sections:
+        out_sections.append((f"shell/extensions/{sec}", items))
+
+    formatted = format_dconf_ini(out_sections)
+    return scrub_home_path(formatted, scrub_home, HOME_PLACEHOLDER)
+
+
+def get_configured_shell_theme() -> str:
+    default_theme = "Marble-Capsule-Glass-dark"
+    if not DCONF_TEMPLATE_PATH.is_file():
+        return default_theme
+    text = DCONF_TEMPLATE_PATH.read_text(encoding="utf-8")
+    for sec, items in parse_dconf_ini(text):
+        if sec == "shell/extensions/user-theme":
+            for k, v in items:
+                if k == "name":
+                    cleaned = v.strip().strip("'\"")
+                    if cleaned:
+                        return cleaned
+    return default_theme
+
+
+# ---------------------------------------------------------------------------
+# Diff & Drift Detection (Strictly Read-Only)
+# ---------------------------------------------------------------------------
+
+
+def _read_text_or_none(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def _unified_text_diff(
+    repo_text: str, live_text: str, repo_label: str, live_label: str
+) -> list[str]:
+    if repo_text == live_text:
+        return []
+    return list(
+        difflib.unified_diff(
+            repo_text.splitlines(keepends=True),
+            live_text.splitlines(keepends=True),
+            fromfile=repo_label,
+            tofile=live_label,
+        )
+    )
+
+
+def _compare_file_pair(
+    repo_path: Path,
+    live_path: Path,
+    rel_label: str,
+    *,
+    mode: str = "plain",
+    home: Path,
+    optional_in_live: bool = False,
+) -> list[str]:
+    repo_exists = repo_path.is_file()
+    live_exists = live_path.is_file()
+    if not repo_exists and not live_exists:
+        return []
+    if repo_exists and not live_exists:
+        if optional_in_live:
+            return []
+        repo_text = _read_text_or_none(repo_path)
+        if repo_text is None:
+            return [f"Binary file only in repo: {rel_label} (missing at {live_path})\n"]
+        return _unified_text_diff(
+            repo_text, "", f"repo/{rel_label}", f"live/{rel_label} (missing)"
+        )
+    if live_exists and not repo_exists:
+        live_text = _read_text_or_none(live_path)
+        if live_text is None:
+            return [f"Binary file only in live: {live_path} (missing in repo/{rel_label})\n"]
+        return _unified_text_diff(
+            "", live_text, f"repo/{rel_label} (missing)", f"live/{rel_label}"
+        )
+
+    # Both exist
+    repo_bytes = repo_path.read_bytes()
+    live_bytes = live_path.read_bytes()
+    if mode == "plain" or mode == "executable":
+        if repo_bytes == live_bytes:
+            return []
+        repo_text = _read_text_or_none(repo_path)
+        live_text = _read_text_or_none(live_path)
+        if repo_text is None or live_text is None:
+            return [
+                f"Binary files differ: repo/{rel_label} ({sha256_file(repo_path)[:12]}) "
+                f"!= live/{rel_label} ({sha256_file(live_path)[:12]})\n"
+            ]
+        return _unified_text_diff(
+            repo_text, live_text, f"repo/{rel_label}", f"live/{rel_label}"
+        )
+
+    repo_text = repo_path.read_text(encoding="utf-8")
+    live_text = live_path.read_text(encoding="utf-8")
+    if mode == "template":
+        live_norm = scrub_home_path(live_text, home, HOME_PLACEHOLDER)
+    elif mode == "normalize_home":
+        live_norm = scrub_home_path(live_text, home, "$HOME")
+    else:
+        live_norm = live_text
+    return _unified_text_diff(
+        repo_text, live_norm, f"repo/{rel_label}", f"live/{rel_label}"
+    )
+
+
+def _walk_rel_files(root: Path) -> set[str]:
+    rels: set[str] = set()
+    if not root.is_dir():
+        return rels
+    for dirpath, _, filenames in os.walk(root):
+        for fname in filenames:
+            p = Path(dirpath) / fname
+            if is_forbidden_name(p):
+                continue
+            rels.add(str(p.relative_to(root)))
+    return rels
+
+
+def compute_all_diffs(home: Path) -> tuple[list[tuple[str, list[str]]], str | None]:
+    """Return ([(label, diff_lines), ...], dconf_error_or_None)."""
+    diffs: list[tuple[str, list[str]]] = []
+
+    # 1. Tracked individual files
+    for fm in TRACKED_FILES:
+        repo_p = REPO_ROOT / fm.repo_rel
+        live_p = home / fm.home_rel
+        d = _compare_file_pair(
+            repo_p,
+            live_p,
+            fm.repo_rel,
+            mode=fm.mode,
+            home=home,
+            optional_in_live=fm.optional_in_live,
+        )
+        if d:
+            diffs.append((fm.repo_rel, d))
+
+    # 2. Tracked directories
+    for repo_rel_dir, home_rel_dir in TRACKED_DIRS:
+        repo_dir = REPO_ROOT / repo_rel_dir
+        live_dir = home / home_rel_dir
+        all_rels = sorted(_walk_rel_files(repo_dir) | _walk_rel_files(live_dir))
+        for rel in all_rels:
+            d = _compare_file_pair(
+                repo_dir / rel,
+                live_dir / rel,
+                f"{repo_rel_dir}/{rel}",
+                mode="plain",
+                home=home,
+            )
+            if d:
+                diffs.append((f"{repo_rel_dir}/{rel}", d))
+
+    # 3. Kimpanel overlay files
+    live_kimpanel_dir = home / ".local/share/gnome-shell/extensions" / KIMPANEL_UUID
+    for fname in KIMPANEL_OVERLAY_FILES:
+        repo_p = REPO_ROOT / "extensions" / "overlays" / KIMPANEL_UUID / fname
+        live_p = live_kimpanel_dir / fname
+        rel_label = f"extensions/overlays/{KIMPANEL_UUID}/{fname}"
+        d = _compare_file_pair(repo_p, live_p, rel_label, mode="plain", home=home)
+        if d:
+            diffs.append((rel_label, d))
+
+    # 4. Scoped dconf (skip when inspecting an isolated non-live --target-home)
+    dconf_err: str | None = None
+    is_live_home = home.resolve() == Path.home().resolve()
+    if DCONF_TEMPLATE_PATH.is_file() and is_live_home:
+        try:
+            live_dconf = export_live_dconf(Path.home())
+            repo_dconf_raw = DCONF_TEMPLATE_PATH.read_text(encoding="utf-8")
+            repo_dconf_canon = format_dconf_ini(parse_dconf_ini(repo_dconf_raw))
+            d = _unified_text_diff(
+                repo_dconf_canon,
+                live_dconf,
+                "repo/dconf/gnome-desktop.dconf.in",
+                "live/dconf(/org/gnome/)",
+            )
+            if d:
+                diffs.append(("dconf/gnome-desktop.dconf.in", d))
+        except Exception as exc:
+            dconf_err = str(exc)
+
+    return diffs, dconf_err
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: status
+# ---------------------------------------------------------------------------
+
+
+def _status_tag(ok: bool, warn: bool = False) -> str:
+    if ok:
+        return "[OK]  "
+    return "[WARN]" if warn else "[MISS]"
+
+
+def _check_fcitx5_shift_trigger(config_path: Path) -> tuple[bool, str]:
+    if not config_path.is_file():
+        return False, "fcitx5 config missing"
+    text = config_path.read_text(encoding="utf-8", errors="replace")
+    in_trigger = False
+    keys: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_trigger = line == "[Hotkey/TriggerKeys]"
+            continue
+        if in_trigger and "=" in line:
+            _, val = line.split("=", 1)
+            keys.append(val.strip())
+    has_l = "Shift_L" in keys
+    has_r = "Shift_R" in keys
+    has_ctrl_space = "Control+space" in keys
+    if has_l and has_r:
+        detail = ", ".join(keys)
+        return True, f"TriggerKeys=({detail})"
+    return False, f"TriggerKeys missing Shift_L/Shift_R (found: {', '.join(keys) or 'none'})"
+
+
+def _get_enabled_extensions() -> set[str]:
+    if shutil.which("gnome-extensions"):
+        res = run_cmd(["gnome-extensions", "list", "--enabled"], use_dbus=True)
+        if res.returncode == 0:
+            return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+    # Fallback to dconf
+    if shutil.which("dconf"):
+        res = run_cmd(["dconf", "read", "/org/gnome/shell/enabled-extensions"], use_dbus=True)
+        if res.returncode == 0:
+            return set(re.findall(r"'([^']+)'", res.stdout))
+    return set()
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    home = Path(args.target_home).expanduser().resolve() if args.target_home else Path.home().resolve()
+    manifest = load_manifest()
+
+    print(f"=== Ubuntu GNOME Desktop Status ({home}) ===")
+
+    # 1. Themes
+    print("\n[Themes & Icons & Cursor]")
+    themes_dir = home / ".local/share/themes"
+    themes_links = home / ".themes"
+    for name in ("Marble-Capsule-Glass-dark", "Marble-Capsule-Glass-light"):
+        installed = (themes_dir / name / "gnome-shell" / "gnome-shell.css").is_file()
+        linked = (themes_links / name).exists()
+        print(f"  {_status_tag(installed and linked)} {name} (installed={installed}, ~/.themes link={linked})")
+
+    adw_ok = (themes_dir / "adw-gtk3-dark").is_dir() or Path("/usr/share/themes/adw-gtk3-dark").is_dir()
+    print(f"  {_status_tag(adw_ok)} adw-gtk3-dark")
+
+    icons_dir = home / ".local/share/icons"
+    papirus_ok = (icons_dir / "Papirus-Dark").is_dir() or Path("/usr/share/icons/Papirus-Dark").is_dir()
+    print(f"  {_status_tag(papirus_ok)} Papirus-Dark")
+
+    anya_installed = (icons_dir / "AnyaCursor" / "index.theme").is_file()
+    anya_linked = (home / ".icons" / "AnyaCursor").exists()
+    print(f"  {_status_tag(anya_installed and anya_linked)} AnyaCursor (installed={anya_installed}, ~/.icons link={anya_linked})")
+
+    # 2. Windows Fonts
+    print("\n[Windows Fonts]")
+    win_fonts_cfg = manifest.get("windows_fonts", {})
+    dest_subdir = win_fonts_cfg.get("dest_subdir", "windows")
+    win_fonts_dir = home / ".local/share/fonts" / dest_subdir
+    font_files = (
+        sorted(p.name for p in win_fonts_dir.iterdir() if p.is_file() and p.suffix.lower() in {".ttf", ".ttc", ".otf"})
+        if win_fonts_dir.is_dir()
+        else []
+    )
+    lower_fonts = {f.lower() for f in font_files}
+    key_fonts_present = all(k in lower_fonts for k in ("msyh.ttc", "segoeui.ttf", "consola.ttf"))
+    print(
+        f"  {_status_tag(bool(font_files), warn=not key_fonts_present)} "
+        f"{win_fonts_dir} ({len(font_files)} font files; core msyh/segoeui/consola={key_fonts_present})"
+    )
+
+    # 3. Extensions
+    print("\n[GNOME Shell Extensions]")
+    enabled_exts = _get_enabled_extensions()
+    user_ext_dir = home / ".local/share/gnome-shell/extensions"
+    sys_ext_dir = Path("/usr/share/gnome-shell/extensions")
+    for ext in manifest.get("extensions", []):
+        uuid = ext["uuid"]
+        installed = (user_ext_dir / uuid).is_dir() or (sys_ext_dir / uuid).is_dir()
+        enabled = uuid in enabled_exts
+        extra = ""
+        if ext.get("has_overlay"):
+            overlay_ok = all(
+                (user_ext_dir / uuid / f).is_file()
+                and (REPO_ROOT / "extensions" / "overlays" / uuid / f).is_file()
+                and (user_ext_dir / uuid / f).read_bytes()
+                == (REPO_ROOT / "extensions" / "overlays" / uuid / f).read_bytes()
+                for f in KIMPANEL_OVERLAY_FILES
+            )
+            extra = f", overlay_synced={overlay_ok}"
+        print(f"  {_status_tag(installed and enabled)} {uuid} (installed={installed}, enabled={enabled}{extra})")
+
+    # 4. Guardrails & Integrations
+    print("\n[Desktop Guardrails & Integrations]")
+    gtk4_css = home / GTK4_FORBIDDEN_CSS_REL
+    gtk4_clean = not gtk4_css.exists() and not gtk4_css.is_symlink()
+    print(f"  {_status_tag(gtk4_clean, warn=True)} gtk-4.0/gtk.css absent ({'clean' if gtk4_clean else f'FOUND {gtk4_css}'})")
+
+    wechat_bin = home / ".local/bin/wechat-smart-launch"
+    wechat_bin_ok = wechat_bin.is_file() and os.access(wechat_bin, os.X_OK)
+    wechat_desktop = home / ".local/share/applications/wechat.desktop"
+    wechat_desktop_ok = (
+        wechat_desktop.is_file()
+        and "wechat-smart-launch" in wechat_desktop.read_text(encoding="utf-8", errors="replace")
+    )
+    print(
+        f"  {_status_tag(wechat_bin_ok and wechat_desktop_ok)} wechat-smart-launch "
+        f"(bin_exec={wechat_bin_ok}, desktop_entry={wechat_desktop_ok})"
+    )
+
+    shift_ok, shift_detail = _check_fcitx5_shift_trigger(home / ".config/fcitx5/config")
+    print(f"  {_status_tag(shift_ok)} Fcitx5 Shift trigger ({shift_detail})")
+
+    # 5. Drift Summary
+    print("\n[Repository Drift]")
+    diffs, dconf_err = compute_all_diffs(home)
+    if dconf_err:
+        print(f"  [WARN] Could not inspect live dconf: {dconf_err}")
+    if not diffs and not dconf_err:
+        print("  [OK]   Clean — no drift detected between live desktop and repo.")
+    else:
+        for label, _ in diffs:
+            print(f"  [DIFF] {label}")
+        print(f"  -> {len(diffs)} item(s) drifted. Run `./bin/desktopctl diff` for details.")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: diff
+# ---------------------------------------------------------------------------
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    home = Path(args.target_home).expanduser().resolve() if args.target_home else Path.home().resolve()
+    diffs, dconf_err = compute_all_diffs(home)
+
+    if dconf_err:
+        print(f"[warn] Live dconf comparison unavailable: {dconf_err}", file=sys.stderr)
+
+    if not diffs:
+        print("No drift detected")
+        return 0
+
+    for _, lines in diffs:
+        sys.stdout.writelines(lines)
+        if lines and not lines[-1].endswith("\n"):
+            sys.stdout.write("\n")
+
+    return 1 if args.exit_code else 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: capture
+# ---------------------------------------------------------------------------
+
+
+def _write_if_changed(dst: Path, data: bytes, *, dry_run: bool, executable: bool = False) -> bool:
+    changed = (not dst.is_file()) or (dst.read_bytes() != data)
+    if changed and not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+    if executable and not dry_run and dst.is_file():
+        dst.chmod(0o755)
+    return changed
+
+
+def _sync_dir_files(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    dry_run: bool,
+    remove_stale: bool = True,
+) -> list[str]:
+    updated: list[str] = []
+    if not src_dir.is_dir():
+        return updated
+
+    src_rels = _walk_rel_files(src_dir)
+    for rel in sorted(src_rels):
+        src_p = src_dir / rel
+        dst_p = dst_dir / rel
+        if is_forbidden_name(src_p):
+            continue
+        data = src_p.read_bytes()
+        if _write_if_changed(dst_p, data, dry_run=dry_run):
+            updated.append(str(dst_p))
+
+    if remove_stale and dst_dir.is_dir():
+        dst_rels = _walk_rel_files(dst_dir)
+        for stale_rel in sorted(dst_rels - src_rels):
+            stale_p = dst_dir / stale_rel
+            if not dry_run:
+                stale_p.unlink(missing_ok=True)
+            updated.append(f"{stale_p} (removed)")
+
+    return updated
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    home = Path(args.target_home).expanduser().resolve() if args.target_home else Path.home().resolve()
+    dry_run = args.dry_run
+    updated: list[str] = []
+    home_str = str(home)
+
+    # 1. Tracked individual files
+    for fm in TRACKED_FILES:
+        if not fm.capture:
+            continue
+        live_p = home / fm.home_rel
+        repo_p = REPO_ROOT / fm.repo_rel
+        if not live_p.is_file():
+            if fm.optional_in_live:
+                continue
+            print(f"[skip] Live file missing: {live_p}")
+            continue
+        if is_forbidden_name(live_p):
+            continue
+
+        if fm.mode == "template":
+            text = scrub_home_path(live_p.read_text(encoding="utf-8"), home, HOME_PLACEHOLDER)
+            data = text.encode("utf-8")
+        elif fm.mode == "normalize_home":
+            text = scrub_home_path(live_p.read_text(encoding="utf-8"), home, "$HOME")
+            data = text.encode("utf-8")
+        else:
+            data = live_p.read_bytes()
+            # Warn if an unexpected literal home path exists in a plain text file
+            try:
+                decoded = data.decode("utf-8")
+                if home_str and home_str != "/" and home_str in decoded:
+                    print(
+                        f"[warn] Literal home path detected in {fm.repo_rel}; review before committing!",
+                        file=sys.stderr,
+                    )
+            except UnicodeDecodeError:
+                pass
+
+        if _write_if_changed(repo_p, data, dry_run=dry_run, executable=(fm.mode == "executable")):
+            updated.append(fm.repo_rel)
+
+    # 2. Tracked directories
+    for repo_rel_dir, home_rel_dir in TRACKED_DIRS:
+        live_dir = home / home_rel_dir
+        repo_dir = REPO_ROOT / repo_rel_dir
+        if not live_dir.is_dir():
+            print(f"[skip] Live directory missing: {live_dir}")
+            continue
+        changed_paths = _sync_dir_files(live_dir, repo_dir, dry_run=dry_run, remove_stale=True)
+        for p_str in changed_paths:
+            if p_str.startswith(str(REPO_ROOT)):
+                p_str = p_str[len(str(REPO_ROOT)) + 1 :]
+            updated.append(p_str)
+
+    # 3. Kimpanel overlays
+    live_kimpanel = home / ".local/share/gnome-shell/extensions" / KIMPANEL_UUID
+    for fname in KIMPANEL_OVERLAY_FILES:
+        live_p = live_kimpanel / fname
+        repo_rel = f"extensions/overlays/{KIMPANEL_UUID}/{fname}"
+        repo_p = REPO_ROOT / repo_rel
+        if not live_p.is_file():
+            continue
+        if _write_if_changed(repo_p, live_p.read_bytes(), dry_run=dry_run):
+            updated.append(repo_rel)
+
+    # 3b. Keep repo-only themes/custom-overrides.css synced from embedded block
+    # Prefer live dark CSS so `capture --dry-run` accurately previews pending edits
+    live_dark_css = home / ".local/share/themes/Marble-Capsule-Glass-dark/gnome-shell/gnome-shell.css"
+    dark_css_repo = REPO_ROOT / "themes/Marble-Capsule-Glass-dark/gnome-shell/gnome-shell.css"
+    dark_css_src = live_dark_css if live_dark_css.is_file() else dark_css_repo
+    marker = "/* === Custom Capsule Top Bar & Liquid Glass Popups === */"
+    if dark_css_src.is_file():
+        dark_css_text = dark_css_src.read_text(encoding="utf-8")
+        idx = dark_css_text.find(marker)
+        if idx != -1:
+            override_bytes = (dark_css_text[idx:].rstrip("\n") + "\n").encode("utf-8")
+            if _write_if_changed(
+                REPO_ROOT / "themes/custom-overrides.css", override_bytes, dry_run=dry_run
+            ):
+                updated.append("themes/custom-overrides.css")
+
+    # 4. Scoped dconf (skip when capturing from a non-live --target-home to prevent mixing sources)
+    if home.resolve() != Path.home().resolve():
+        print(
+            f"[info] Skipping live session dconf export for non-default --target-home ({home})."
+        )
+    else:
+        try:
+            dconf_text = export_live_dconf(Path.home())
+            if _write_if_changed(DCONF_TEMPLATE_PATH, dconf_text.encode("utf-8"), dry_run=dry_run):
+                updated.append("dconf/gnome-desktop.dconf.in")
+        except Exception as exc:
+            print(f"[warn] Could not capture live dconf: {exc}", file=sys.stderr)
+
+    prefix = "[dry-run] Would update" if dry_run else "Updated"
+    if updated:
+        print(f"{prefix} {len(updated)} file(s):")
+        for item in updated:
+            print(f"  - {item}")
+        if not dry_run:
+            print("\nNext step: git diff && git commit")
+    else:
+        print("Already up to date — no files changed.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: apply
+# ---------------------------------------------------------------------------
+
+
+def _ensure_symlink(link_path: Path, target_path: Path, *, dry_run: bool) -> str:
+    if link_path.is_symlink():
+        if os.readlink(link_path) == str(target_path):
+            return "unchanged"
+        if not dry_run:
+            link_path.unlink()
+            link_path.symlink_to(target_path)
+        return "updated"
+    if link_path.exists():
+        return "conflict"
+    if not dry_run:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(target_path)
+    return "created"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via sibling temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _backup_live_dconf(
+    target_home: Path, *, dry_run: bool, prefix: str = "gnome"
+) -> Path | None:
+    if not shutil.which("dconf"):
+        print("[warn] `dconf` not found; skipping dconf backup.", file=sys.stderr)
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = target_home / ".config" / "gnome-backups"
+    backup_file = backup_dir / f"{prefix}-{stamp}.dconf"
+    if dry_run:
+        print(f"[dry-run] Would save dconf backup to {backup_file}")
+        return backup_file
+    dump_out = _dconf_dump_path("/org/gnome/")
+    _atomic_write_text(backup_file, dump_out)
+    print(f"[backup] Saved live /org/gnome/ snapshot to {backup_file}")
+    return backup_file
+
+
+def apply_desktop(
+    *,
+    target_home: Path,
+    is_sandbox: bool,
+    dry_run: bool,
+    with_monitors: bool,
+    no_dconf: bool,
+    force_dconf: bool,
+    no_reload: bool,
+) -> int:
+    should_apply_dconf = (not no_dconf) and ((not is_sandbox) or force_dconf)
+    should_reload = (not no_reload) and (not is_sandbox) and (not dry_run)
+
+    print(
+        f"=== desktopctl apply (target={target_home}"
+        f"{', sandbox' if is_sandbox else ''}"
+        f"{', dry-run' if dry_run else ''}) ==="
+    )
+
+    # 1. Pre-apply backup on live home
+    if should_apply_dconf:
+        _backup_live_dconf(target_home, dry_run=dry_run)
+    elif is_sandbox:
+        print("[sandbox] Skipping live dconf backup/load and desktop reloads.")
+
+    # 2. Verify and unpack AnyaCursor
+    ok, msg = verify_cursor_archive()
+    if not ok:
+        print(f"[error] {msg}", file=sys.stderr)
+        return 1
+    icons_dir = target_home / ".local" / "share" / "icons"
+    if dry_run:
+        print(f"[dry-run] Verified AnyaCursor.tar.xz ({msg[:12]}...); would unpack to {icons_dir}")
+    else:
+        safe_extract_tar(CURSOR_ARCHIVE_PATH, icons_dir)
+        print(f"[cursor] Unpacked AnyaCursor into {icons_dir / 'AnyaCursor'}")
+
+    cursor_link = target_home / ".icons" / "AnyaCursor"
+    cursor_target = icons_dir / "AnyaCursor"
+    res_link = _ensure_symlink(cursor_link, cursor_target, dry_run=dry_run)
+    if res_link == "conflict":
+        print(f"[warn] {cursor_link} exists and is not a symlink; leaving untouched.")
+    else:
+        print(f"[cursor] Symlink {cursor_link} -> {cursor_target} ({res_link})")
+
+    # Default cursor inheritance fallback for XWayland/X11 apps (backup any differing file first)
+    default_cursor_content = b"[Icon Theme]\nInherits=AnyaCursor\n"
+    backup_stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = target_home / ".config" / "gnome-backups"
+    for slug, fallback_rel in (
+        ("local-share-icons", ".local/share/icons/default/index.theme"),
+        ("home-icons", ".icons/default/index.theme"),
+    ):
+        fb_path = target_home / fallback_rel
+        needs_write = (not fb_path.is_file()) or (fb_path.read_bytes() != default_cursor_content)
+        if needs_write:
+            if fb_path.is_file():
+                fb_bak = backup_dir / f"cursor-default-{slug}-{backup_stamp}.index.theme"
+                if dry_run:
+                    print(f"[dry-run] Would back up {fb_path} -> {fb_bak}")
+                else:
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fb_path, fb_bak)
+                    print(f"[cursor] Backed up existing {fb_path} -> {fb_bak}")
+            _write_if_changed(fb_path, default_cursor_content, dry_run=dry_run)
+            print(
+                f"[dry-run] Would write {fb_path}" if dry_run else f"[cursor] Wrote {fb_path}"
+            )
+
+    # 3. Deploy Themes & ~/.themes symlinks
+    for theme_name in ("Marble-Capsule-Glass-dark", "Marble-Capsule-Glass-light"):
+        src_theme = REPO_ROOT / "themes" / theme_name
+        dst_theme = target_home / ".local" / "share" / "themes" / theme_name
+        if src_theme.is_dir():
+            changed = _sync_dir_files(src_theme, dst_theme, dry_run=dry_run, remove_stale=True)
+            print(
+                f"[theme] {theme_name}: "
+                f"{'would update' if dry_run else 'updated'} {len(changed)} file(s)"
+                if changed
+                else f"[theme] {theme_name}: up to date"
+            )
+            link_status = _ensure_symlink(
+                target_home / ".themes" / theme_name, dst_theme, dry_run=dry_run
+            )
+            if link_status == "conflict":
+                print(f"[warn] {target_home / '.themes' / theme_name} exists as non-symlink.")
+        else:
+            print(f"[warn] Missing repo theme directory: {src_theme}")
+
+    # Also ensure ~/.themes symlinks for adw-gtk3 / adw-gtk3-dark if installed
+    for gtk_theme_name in ("adw-gtk3", "adw-gtk3-dark"):
+        gtk_theme_dst = target_home / ".local" / "share" / "themes" / gtk_theme_name
+        if gtk_theme_dst.is_dir():
+            _ensure_symlink(
+                target_home / ".themes" / gtk_theme_name, gtk_theme_dst, dry_run=dry_run
+            )
+
+    # 4. Deploy Tracked Files (configs, custom-overrides.css, rendered templates, scripts/bin)
+    files_changed = 0
+    for fm in TRACKED_FILES:
+        src_p = REPO_ROOT / fm.repo_rel
+        dst_p = target_home / fm.home_rel
+        if not src_p.is_file():
+            if fm.optional_in_live:
+                continue
+            print(f"[warn] Missing repo file: {src_p}")
+            continue
+        if fm.mode == "template":
+            rendered = render_home_template(src_p.read_text(encoding="utf-8"), target_home)
+            data = rendered.encode("utf-8")
+        else:
+            data = src_p.read_bytes()
+        is_exec = fm.mode == "executable"
+        changed = _write_if_changed(dst_p, data, dry_run=dry_run, executable=is_exec)
+        if is_exec and not dry_run and dst_p.is_file():
+            dst_p.chmod(0o755)
+        if changed:
+            files_changed += 1
+            action = "[dry-run] Would write" if dry_run else "[write]"
+            print(f"{action} {dst_p}")
+
+    # Sync Fcitx5 theme directories
+    for repo_rel_dir, home_rel_dir in TRACKED_DIRS:
+        if not repo_rel_dir.startswith("configs/"):
+            continue
+        src_dir = REPO_ROOT / repo_rel_dir
+        dst_dir = target_home / home_rel_dir
+        if src_dir.is_dir():
+            changed = _sync_dir_files(src_dir, dst_dir, dry_run=dry_run, remove_stale=True)
+            files_changed += len(changed)
+
+    print(
+        f"[configs] {'Would update' if dry_run else 'Updated'} {files_changed} tracked file(s)."
+    )
+
+    # Clean up legacy low-numbered 10-dev-path.conf ONLY when it is an exact single-line dev PATH file
+    legacy_dev_path = target_home / ".config" / "environment.d" / "10-dev-path.conf"
+    if legacy_dev_path.is_file():
+        legacy_lines = [
+            ln.strip()
+            for ln in legacy_dev_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        exact_matches = {
+            "PATH=$HOME/.local/bin:$PATH",
+            f"PATH={target_home}/.local/bin:$PATH",
+        }
+        if len(legacy_lines) == 1 and legacy_lines[0] in exact_matches:
+            legacy_bak = backup_dir / f"10-dev-path.conf.{backup_stamp}"
+            if dry_run:
+                print(
+                    f"[dry-run] Would back up and move superseded {legacy_dev_path} -> {legacy_bak}"
+                )
+            else:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(legacy_dev_path), str(legacy_bak))
+                print(
+                    f"[env.d] Backed up and moved superseded {legacy_dev_path} -> {legacy_bak}"
+                )
+        else:
+            print(
+                f"[env.d] Preserving customized {legacy_dev_path} (contains extra/custom entries)."
+            )
+
+    # 5. Move stray GTK-4.0 gtk.css to backup (1-A native libadwaita guardrail; never permanent data loss)
+    stray_gtk4_css = target_home / GTK4_FORBIDDEN_CSS_REL
+    if stray_gtk4_css.exists() or stray_gtk4_css.is_symlink():
+        gtk4_bak = backup_dir / f"gtk4-gtk.css.{backup_stamp}"
+        if dry_run:
+            print(f"[dry-run] Would back up and move stray {stray_gtk4_css} -> {gtk4_bak}")
+        else:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stray_gtk4_css), str(gtk4_bak))
+            print(f"[gtk4] Backed up and moved stray {stray_gtk4_css} -> {gtk4_bak}")
+
+    # 6. Optional monitors.xml (ONLY when --with-monitors is explicitly passed)
+    if with_monitors:
+        mon_src = REPO_ROOT / MONITORS_REPO_REL
+        mon_dst = target_home / MONITORS_HOME_REL
+        if mon_src.is_file():
+            changed = _write_if_changed(mon_dst, mon_src.read_bytes(), dry_run=dry_run)
+            print(
+                f"[monitors] {'Would copy' if dry_run else 'Copied'} {mon_src.name} -> {mon_dst}"
+                if changed
+                else f"[monitors] {mon_dst} already up to date"
+            )
+        else:
+            print(f"[warn] {mon_src} not found; skipping --with-monitors.")
+
+    # 7. Kimpanel extension overlay
+    kimpanel_js_changed = False
+    kimpanel_target_dir = (
+        target_home / ".local" / "share" / "gnome-shell" / "extensions" / KIMPANEL_UUID
+    )
+    if kimpanel_target_dir.is_dir():
+        for fname in KIMPANEL_OVERLAY_FILES:
+            src_overlay = REPO_ROOT / "extensions" / "overlays" / KIMPANEL_UUID / fname
+            dst_overlay = kimpanel_target_dir / fname
+            bak_overlay = kimpanel_target_dir / f"{fname}.bak"
+            if not src_overlay.is_file():
+                continue
+            new_bytes = src_overlay.read_bytes()
+            existed = dst_overlay.is_file()
+            prev_bytes = dst_overlay.read_bytes() if existed else None
+            if existed and not bak_overlay.exists():
+                if dry_run:
+                    print(f"[dry-run] Would back up {dst_overlay} -> {bak_overlay}")
+                else:
+                    shutil.copy2(dst_overlay, bak_overlay)
+                    print(f"[overlay] Backed up original {dst_overlay.name} -> {bak_overlay.name}")
+            if prev_bytes != new_bytes:
+                if fname == "panel.js":
+                    kimpanel_js_changed = True
+                if dry_run:
+                    print(f"[dry-run] Would install overlay {dst_overlay}")
+                else:
+                    dst_overlay.write_bytes(new_bytes)
+                    print(f"[overlay] Installed {dst_overlay}")
+            else:
+                print(f"[overlay] {dst_overlay.name} already up to date")
+    else:
+        print(
+            f"[skip] {KIMPANEL_UUID} is not installed at {kimpanel_target_dir}; "
+            "run `desktopctl bootstrap` first, then re-run `desktopctl apply`."
+        )
+
+    # 8. Desktop & Font Caches (live home only)
+    if not dry_run and not is_sandbox:
+        apps_dir = target_home / ".local" / "share" / "applications"
+        if shutil.which("update-desktop-database") and apps_dir.is_dir():
+            run_cmd(["update-desktop-database", str(apps_dir)])
+            print("[cache] Updated desktop entry database.")
+        if shutil.which("fc-cache"):
+            run_cmd(["fc-cache", "-f"])
+            print("[cache] Rebuilt fontconfig cache.")
+
+    # 9. Load dconf
+    if should_apply_dconf:
+        if not DCONF_TEMPLATE_PATH.is_file():
+            print(f"[warn] Missing {DCONF_TEMPLATE_PATH}; skipping dconf load.")
+        else:
+            rendered_dconf = render_home_template(
+                DCONF_TEMPLATE_PATH.read_text(encoding="utf-8"), target_home
+            )
+            if dry_run:
+                print(
+                    f"[dry-run] Would load rendered {DCONF_TEMPLATE_PATH.name} "
+                    f"({len(rendered_dconf)} bytes) into /org/gnome/"
+                )
+            else:
+                if not shutil.which("dconf"):
+                    print("[error] `dconf` not found in PATH.", file=sys.stderr)
+                    return 1
+                res = run_cmd(
+                    ["dconf", "load", "/org/gnome/"],
+                    input_text=rendered_dconf,
+                    use_dbus=True,
+                )
+                if res.returncode != 0:
+                    print(f"[error] dconf load failed: {res.stderr.strip()}", file=sys.stderr)
+                    return 1
+                print("[dconf] Loaded /org/gnome/ settings.")
+
+    # 10. Live Reloads (Fcitx5 + user-theme CSS hot-reload)
+    if should_reload:
+        # Reload Fcitx5 if running
+        if shutil.which("fcitx5-remote"):
+            running = subprocess.run(
+                ["pgrep", "-u", str(os.getuid()), "-x", "fcitx5"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+            if running:
+                r = run_cmd(["fcitx5-remote", "-r"], use_dbus=True)
+                if r.returncode == 0:
+                    print("[reload] Reloaded Fcitx5 configuration.")
+                else:
+                    print(f"[warn] fcitx5-remote -r returned {r.returncode}: {r.stderr.strip()}")
+
+        # Hot-reload user-theme CSS ('' -> theme_name)
+        if shutil.which("dconf"):
+            theme_name = get_configured_shell_theme()
+            key = "/org/gnome/shell/extensions/user-theme/name"
+            run_cmd(["dconf", "write", key, "''"], use_dbus=True)
+            r = run_cmd(["dconf", "write", key, f"'{theme_name}'"], use_dbus=True)
+            if r.returncode == 0:
+                print(f"[reload] Hot-reloaded GNOME Shell user-theme CSS -> {theme_name}")
+
+    if kimpanel_js_changed:
+        print(
+            "\n[NOTE] kimpanel@kde.org/panel.js changed. GNOME Shell on Wayland caches "
+            "extension JS modules for the lifetime of the session — log out and log "
+            "back in once for the panel.js update to take effect."
+        )
+
+    print("\nApply completed successfully.")
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    live_home = Path.home().resolve()
+    if args.target_home:
+        target_home = Path(args.target_home).expanduser().resolve()
+        is_sandbox = target_home != live_home
+    else:
+        target_home = live_home
+        is_sandbox = False
+
+    return apply_desktop(
+        target_home=target_home,
+        is_sandbox=is_sandbox,
+        dry_run=args.dry_run,
+        with_monitors=args.with_monitors,
+        no_dconf=args.no_dconf,
+        force_dconf=args.force_dconf,
+        no_reload=args.no_reload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: bootstrap
+# ---------------------------------------------------------------------------
+
+
+def _resolve_upstream_url(entry: dict | str | None, fallback: str) -> str:
+    if isinstance(entry, str) and entry.startswith(("http://", "https://")):
+        return entry
+    if isinstance(entry, dict):
+        for key in ("download_url", "tarball_url", "archive_url", "asset_url", "url"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                # Avoid bare GitHub repo URLs when a release tarball fallback exists
+                if re.fullmatch(r"https://github\.com/[^/]+/[^/]+/?", val):
+                    continue
+                return val
+    return fallback
+
+
+def _download_file(url: str, dst: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=45) as resp, dst.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _fetch_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _detect_gnome_shell_version() -> tuple[str, str]:
+    """Return (full_version, major_version), e.g. ('50.1', '50')."""
+    if shutil.which("gnome-shell"):
+        res = run_cmd(["gnome-shell", "--version"])
+        if res.returncode == 0:
+            m = re.search(r"(\d+)(?:\.(\d+))?", res.stdout)
+            if m:
+                major = m.group(1)
+                full = f"{major}.{m.group(2)}" if m.group(2) else major
+                return full, major
+    return "50", "50"
+
+
+def _install_apt_packages(packages: list[str], *, dry_run: bool) -> None:
+    if not packages:
+        return
+    if os.geteuid() == 0:
+        prefix: list[str] = []
+    elif shutil.which("sudo"):
+        prefix = ["sudo"]
+    elif shutil.which("pkexec"):
+        prefix = ["pkexec"]
+    else:
+        raise RuntimeError("Neither `sudo` nor `pkexec` found to install APT packages.")
+
+    update_cmd = [*prefix, "apt-get", "update"]
+    install_cmd = [*prefix, "apt-get", "install", "-y", *packages]
+    if dry_run:
+        print(f"[dry-run] Would run: {' '.join(update_cmd)}")
+        print(f"[dry-run] Would run: {' '.join(install_cmd)}")
+        return
+    subprocess.run(update_cmd, check=True)
+    subprocess.run(install_cmd, check=True)
+
+
+def _install_adw_gtk3(home: Path, manifest: dict, *, dry_run: bool, force: bool) -> None:
+    themes_dir = home / ".local" / "share" / "themes"
+    if not force and (themes_dir / "adw-gtk3").is_dir() and (themes_dir / "adw-gtk3-dark").is_dir():
+        print("[skip] adw-gtk3 & adw-gtk3-dark already installed.")
+        return
+
+    url = _resolve_upstream_url(
+        manifest.get("upstream", {}).get("adw_gtk3"), DEFAULT_ADW_GTK3_URL
+    )
+    if dry_run:
+        print(f"[dry-run] Would download and install adw-gtk3 from {url} -> {themes_dir}")
+        return
+
+    print(f"[download] adw-gtk3 <- {url}")
+    with tempfile.TemporaryDirectory(prefix="desktopctl-adw-") as td:
+        td_path = Path(td)
+        archive = td_path / "adw-gtk3.tar.xz"
+        _download_file(url, archive)
+        extract_dir = td_path / "extract"
+        safe_extract_tar(archive, extract_dir)
+        themes_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("adw-gtk3", "adw-gtk3-dark"):
+            matches = [p for p in extract_dir.rglob(name) if p.is_dir()]
+            if not matches:
+                raise RuntimeError(f"Expected directory `{name}` not found in {url}")
+            dst = themes_dir / name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(matches[0], dst, symlinks=True)
+            _ensure_symlink(home / ".themes" / name, dst, dry_run=False)
+    print("[install] Installed adw-gtk3 & adw-gtk3-dark.")
+
+
+def _install_papirus(home: Path, manifest: dict, *, dry_run: bool, force: bool) -> None:
+    icons_dir = home / ".local" / "share" / "icons"
+    variants = ("Papirus", "Papirus-Dark", "Papirus-Light")
+    if not force and all((icons_dir / v).is_dir() for v in variants):
+        print("[skip] Papirus icon themes already installed.")
+        return
+
+    url = _resolve_upstream_url(
+        manifest.get("upstream", {}).get("papirus_icons"), DEFAULT_PAPIRUS_URL
+    )
+    if dry_run:
+        print(f"[dry-run] Would download and install {', '.join(variants)} from {url} -> {icons_dir}")
+        return
+
+    print(f"[download] Papirus icons <- {url}")
+    with tempfile.TemporaryDirectory(prefix="desktopctl-papirus-") as td:
+        td_path = Path(td)
+        archive = td_path / "papirus.tar.gz"
+        _download_file(url, archive)
+        extract_dir = td_path / "extract"
+        safe_extract_tar(archive, extract_dir)
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        for name in variants:
+            candidates = [
+                p for p in extract_dir.rglob(name)
+                if p.is_dir() and (p / "index.theme").is_file()
+            ]
+            if not candidates:
+                raise RuntimeError(f"Expected icon theme `{name}` not found in {url}")
+            dst = icons_dir / name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(candidates[0], dst, symlinks=True)
+            if shutil.which("gtk-update-icon-cache"):
+                run_cmd(["gtk-update-icon-cache", "-f", "-t", str(dst)])
+    print("[install] Installed Papirus, Papirus-Dark, and Papirus-Light.")
+
+
+def _resolve_ego_download_url(uuid: str, full_ver: str, major_ver: str) -> str:
+    quoted_uuid = urllib.parse.quote(uuid, safe="@.-_")
+    for ver in (full_ver, major_ver):
+        query_url = f"{EGO_BASE_URL}/extension-info/?uuid={quoted_uuid}&shell_version={urllib.parse.quote(ver)}"
+        try:
+            info = _fetch_json(query_url)
+            dl = info.get("download_url")
+            if dl:
+                return urllib.parse.urljoin(EGO_BASE_URL, dl)
+        except urllib.error.HTTPError:
+            continue
+
+    # Fallback: query without shell_version and pick best match from shell_version_map
+    info = _fetch_json(f"{EGO_BASE_URL}/extension-info/?uuid={quoted_uuid}")
+    vmap = info.get("shell_version_map") or {}
+    chosen_key: str | None = None
+    if full_ver in vmap:
+        chosen_key = full_ver
+    elif major_ver in vmap:
+        chosen_key = major_ver
+    else:
+        major_matches = [k for k in vmap if k.split(".")[0] == major_ver]
+        if major_matches:
+            chosen_key = sorted(major_matches)[-1]
+        elif vmap:
+            def _ver_tuple(s: str) -> tuple[int, ...]:
+                return tuple(int(x) for x in re.findall(r"\d+", s))
+            chosen_key = sorted(vmap.keys(), key=_ver_tuple)[-1]
+    if not chosen_key:
+        raise RuntimeError(f"No compatible version found on extensions.gnome.org for {uuid}")
+    dl_info = _fetch_json(
+        f"{EGO_BASE_URL}/extension-info/?uuid={quoted_uuid}&shell_version={urllib.parse.quote(chosen_key)}"
+    )
+    dl = dl_info.get("download_url")
+    if not dl:
+        raise RuntimeError(f"Missing download_url for {uuid} (shell_version={chosen_key})")
+    return urllib.parse.urljoin(EGO_BASE_URL, dl)
+
+
+def _install_extensions(
+    home: Path, manifest: dict, *, dry_run: bool, force: bool
+) -> None:
+    full_ver, major_ver = _detect_gnome_shell_version()
+    user_ext_dir = home / ".local" / "share" / "gnome-shell" / "extensions"
+    print(f"[extensions] Target GNOME Shell version: {full_ver} (major {major_ver})")
+
+    for ext in manifest.get("extensions", []):
+        uuid = ext["uuid"]
+        dst_dir = user_ext_dir / uuid
+        if not force and dst_dir.is_dir():
+            print(f"  [skip] {uuid} already installed.")
+            continue
+        if dry_run:
+            print(f"  [dry-run] Would download & install {uuid} for GNOME Shell {major_ver}")
+            continue
+        dl_url = _resolve_ego_download_url(uuid, full_ver, major_ver)
+        print(f"  [download] {uuid} <- {dl_url}")
+        with tempfile.TemporaryDirectory(prefix="desktopctl-ext-") as td:
+            zip_path = Path(td) / f"{uuid}.zip"
+            _download_file(dl_url, zip_path)
+            if dst_dir.exists():
+                shutil.rmtree(dst_dir)
+            safe_extract_zip(zip_path, dst_dir)
+        schemas_dir = dst_dir / "schemas"
+        if schemas_dir.is_dir() and shutil.which("glib-compile-schemas"):
+            res = run_cmd(["glib-compile-schemas", str(schemas_dir)])
+            if res.returncode != 0:
+                print(
+                    f"  [warn] glib-compile-schemas failed for {uuid}: {res.stderr.strip()}",
+                    file=sys.stderr,
+                )
+        print(f"  [install] Installed {uuid}")
+
+
+def _find_windows_fonts_dir(explicit_path: str | None) -> Path | None:
+    if explicit_path and explicit_path != "AUTO":
+        p = Path(explicit_path).expanduser()
+        return p if p.is_dir() else None
+
+    candidates: list[Path] = [
+        Path("/mnt/win-c/Windows/Fonts"),
+        Path("/mnt/c/Windows/Fonts"),
+    ]
+    user = os.environ.get("USER") or ""
+    for base in (Path("/media") / user, Path("/run/media") / user):
+        if user and base.is_dir():
+            try:
+                for mount in sorted(base.iterdir()):
+                    candidates.append(mount / "Windows" / "Fonts")
+            except OSError:
+                pass
+
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return None
+
+
+def _import_windows_fonts(
+    home: Path,
+    manifest: dict,
+    explicit_arg: str | None,
+    *,
+    dry_run: bool,
+) -> None:
+    wf_cfg = manifest.get("windows_fonts", {})
+    dest_subdir = wf_cfg.get("dest_subdir", "windows")
+    globs: list[str] = wf_cfg.get(
+        "globs", ["msyh*.ttc", "segoe*.ttf", "segui*.ttf", "consola*.ttf"]
+    )
+    dst_dir = home / ".local" / "share" / "fonts" / dest_subdir
+
+    if explicit_arg is None and dst_dir.is_dir():
+        existing = [
+            p for p in dst_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in {".ttf", ".ttc", ".otf"}
+        ]
+        if existing:
+            print(
+                f"[skip] Windows fonts already present in {dst_dir} ({len(existing)} file(s)). "
+                "Pass `--import-win-fonts [PATH]` to re-import."
+            )
+            return
+
+    src_dir = _find_windows_fonts_dir(explicit_arg)
+    if src_dir is None:
+        if explicit_arg and explicit_arg != "AUTO":
+            print(f"[warn] Windows Fonts directory not found: {explicit_arg} (skipping).")
+        else:
+            print(
+                "[skip] No Windows Fonts mount detected (checked /mnt/win-c, /media/$USER/*). "
+                "You can import them later with `--import-win-fonts /path/to/Windows/Fonts`."
+            )
+        return
+
+    matched: list[Path] = []
+    for entry in sorted(src_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        lname = entry.name.lower()
+        if any(fnmatch.fnmatch(lname, g.lower()) for g in globs):
+            matched.append(entry)
+
+    if not matched:
+        print(f"[skip] No matching Microsoft font files found in {src_dir}.")
+        return
+
+    if dry_run:
+        print(f"[dry-run] Would import {len(matched)} Windows font file(s) from {src_dir} -> {dst_dir}")
+        return
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for src_font in matched:
+        dst_font = dst_dir / src_font.name.lower()
+        if not dst_font.is_file() or dst_font.stat().st_size != src_font.stat().st_size:
+            shutil.copy2(src_font, dst_font)
+            copied += 1
+    print(f"[fonts] Imported {copied} new / {len(matched)} matched Windows font(s) into {dst_dir}")
+    if shutil.which("fc-cache"):
+        run_cmd(["fc-cache", "-f"])
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    home = Path.home().resolve()
+    manifest = load_manifest()
+    dry_run = args.dry_run
+
+    print(f"=== desktopctl bootstrap (home={home}{', dry-run' if dry_run else ''}) ===")
+
+    # 1. Optional APT packages
+    apt_pkgs = manifest.get("apt_packages", [])
+    if args.install_apt:
+        _install_apt_packages(apt_pkgs, dry_run=dry_run)
+    else:
+        print(
+            f"[apt] Skipping APT installation ({len(apt_pkgs)} package(s) listed in manifest). "
+            "Pass `--install-apt` on a fresh machine to install them automatically."
+        )
+
+    # 2. Upstream adw-gtk3 & Papirus icons
+    _install_adw_gtk3(home, manifest, dry_run=dry_run, force=args.force)
+    _install_papirus(home, manifest, dry_run=dry_run, force=args.force)
+
+    # 3. GNOME Shell Extensions
+    _install_extensions(home, manifest, dry_run=dry_run, force=args.force)
+
+    # 4. Windows Fonts (explicit or auto-detected)
+    _import_windows_fonts(home, manifest, args.import_win_fonts, dry_run=dry_run)
+
+    # 5. Apply all repo themes, overlays, configs, scripts, and dconf
+    print("")
+    return apply_desktop(
+        target_home=home,
+        is_sandbox=False,
+        dry_run=dry_run,
+        with_monitors=args.with_monitors,
+        no_dconf=args.no_dconf,
+        force_dconf=False,
+        no_reload=args.no_reload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: rollback
+# ---------------------------------------------------------------------------
+
+
+def _list_available_backups(
+    home: Path, *, include_pre_rollback: bool = False
+) -> list[Path]:
+    backups: list[Path] = []
+    backup_dir = home / ".config" / "gnome-backups"
+    if backup_dir.is_dir():
+        all_dconf = sorted(
+            (p for p in backup_dir.iterdir() if p.is_file() and p.suffix == ".dconf"),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        gnome_snaps = [p for p in all_dconf if p.name.startswith("gnome-")]
+        other_snaps = [
+            p
+            for p in all_dconf
+            if not p.name.startswith("gnome-") and not p.name.startswith("pre-rollback-")
+        ]
+        pre_rb = [p for p in all_dconf if p.name.startswith("pre-rollback-")]
+        backups.extend(gnome_snaps)
+        backups.extend(other_snaps)
+        if include_pre_rollback:
+            backups.extend(pre_rb)
+    legacy = home / ".config" / "gnome-backup-pre-option1.dconf"
+    if legacy.is_file():
+        backups.append(legacy)
+    return backups
+
+
+def validate_dconf_backup_text(backup_text: str) -> tuple[bool, str]:
+    """Validate a dconf dump in complete isolation before touching live /org/gnome/."""
+    if not backup_text.strip():
+        return False, "Backup file is empty."
+
+    # Structural line check
+    has_section = False
+    for lineno, raw in enumerate(backup_text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            has_section = True
+            continue
+        if not has_section:
+            return False, f"Line {lineno}: entry found before any [section] header."
+        if "=" not in line:
+            return False, f"Line {lineno}: missing '=' separator ({line[:60]!r})."
+    if not has_section:
+        return False, "Backup file has no [section] headers."
+
+    # Primary validator: throwaway dbus-run-session + dconf load (exact dconf parser)
+    if shutil.which("dbus-run-session") and shutil.which("dconf"):
+        with tempfile.TemporaryDirectory(prefix="desktopctl-validate-") as td:
+            td_path = Path(td).resolve()
+            xdg_cfg = td_path / ".config"
+            xdg_run = td_path / "run"
+            xdg_cfg.mkdir(parents=True, exist_ok=True)
+            xdg_run.mkdir(parents=True, exist_ok=True)
+            os.chmod(xdg_run, 0o700)
+
+            iso_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "XDG_CONFIG_HOME",
+                    "XDG_RUNTIME_DIR",
+                    "DCONF_PROFILE",
+                )
+            }
+            iso_env["HOME"] = str(td_path)
+            iso_env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            iso_env["XDG_RUNTIME_DIR"] = str(xdg_run)
+
+            res = subprocess.run(
+                ["dbus-run-session", "--", "dconf", "load", "/org/gnome/"],
+                input=backup_text,
+                env=iso_env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            if res.returncode != 0:
+                detail = res.stderr.strip() or res.stdout.strip() or "dconf load parse error"
+                return False, detail
+            return True, "validated via isolated dbus-run-session"
+
+    # Fallback validator: GLib.KeyFile + GLib.Variant.parse
+    try:
+        import gi  # type: ignore
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib  # type: ignore
+
+        kf = GLib.KeyFile()
+        kf.load_from_data(backup_text, len(backup_text.encode("utf-8")), GLib.KeyFileFlags.NONE)
+        groups, _ = kf.get_groups()
+        if not groups:
+            return False, "No valid INI groups found."
+        for group in groups:
+            keys, _ = kf.get_keys(group)
+            for key in keys:
+                val = kf.get_value(group, key)
+                GLib.Variant.parse(None, val, None, None)
+        return True, "validated via GLib.KeyFile + GLib.Variant"
+    except Exception as exc:
+        return False, f"GVariant/KeyFile validation failed: {exc}"
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    home = Path.home().resolve()
+
+    if args.list:
+        all_backups = _list_available_backups(home, include_pre_rollback=True)
+        default_backups = _list_available_backups(home, include_pre_rollback=False)
+        latest_default = default_backups[0] if default_backups else None
+        if not all_backups:
+            print("No GNOME dconf backups found.")
+            return 1
+        print("Available GNOME dconf backups (newest first):")
+        for b in all_backups:
+            if b.name.startswith("pre-rollback-"):
+                marker = " (pre-rollback safety)"
+            elif b == latest_default:
+                marker = " (latest default)"
+            else:
+                marker = ""
+            print(f"  {b}{marker}")
+        return 0
+
+    default_backups = _list_available_backups(home, include_pre_rollback=False)
+    if args.backup_file:
+        chosen = Path(args.backup_file).expanduser().resolve()
+    elif default_backups:
+        chosen = default_backups[0]
+    else:
+        print(
+            "No GNOME dconf backups found in ~/.config/gnome-backups/ "
+            "or ~/.config/gnome-backup-pre-option1.dconf.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not chosen.is_file():
+        print(f"Backup file not found: {chosen}", file=sys.stderr)
+        return 1
+
+    backup_text = chosen.read_text(encoding="utf-8", errors="replace")
+
+    # Phase 1: Validate completely in isolation before touching live /org/gnome/
+    valid, val_msg = validate_dconf_backup_text(backup_text)
+    if not valid:
+        print(f"[error] Backup validation failed ({chosen}): {val_msg}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(f"[dry-run] Validated {chosen} ({val_msg}).")
+        print(
+            "[dry-run] Would save pre-rollback safety snapshot, run "
+            f"`dconf reset -f /org/gnome/`, and load {chosen}."
+        )
+        return 0
+
+    if not shutil.which("dconf"):
+        print("[error] `dconf` not found in PATH.", file=sys.stderr)
+        return 1
+
+    # Phase 2: Atomic pre-rollback safety snapshot of live /org/gnome/
+    pre_rollback_path = _backup_live_dconf(home, dry_run=False, prefix="pre-rollback")
+    pre_rollback_text = (
+        pre_rollback_path.read_text(encoding="utf-8")
+        if pre_rollback_path and pre_rollback_path.is_file()
+        else None
+    )
+
+    # Phase 3: Reset + load with automatic recovery from safety snapshot on failure
+    reset_res = run_cmd(["dconf", "reset", "-f", "/org/gnome/"], use_dbus=True)
+    if reset_res.returncode != 0:
+        print(f"[error] dconf reset failed: {reset_res.stderr.strip()}", file=sys.stderr)
+        return 1
+
+    res = run_cmd(
+        ["dconf", "load", "/org/gnome/"],
+        input_text=backup_text,
+        use_dbus=True,
+    )
+    if res.returncode != 0:
+        print(f"[error] dconf load failed: {res.stderr.strip()}", file=sys.stderr)
+        if pre_rollback_text is not None:
+            print("[recover] Restoring pre-rollback safety snapshot...", file=sys.stderr)
+            run_cmd(["dconf", "reset", "-f", "/org/gnome/"], use_dbus=True)
+            rec = run_cmd(
+                ["dconf", "load", "/org/gnome/"],
+                input_text=pre_rollback_text,
+                use_dbus=True,
+            )
+            if rec.returncode == 0:
+                print(
+                    f"[recover] Successfully restored pre-rollback state from {pre_rollback_path}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[error] Auto-recovery failed; manual snapshot saved at {pre_rollback_path}",
+                    file=sys.stderr,
+                )
+        return 1
+
+    print(f"Reset and restored GNOME /org/gnome/ settings from {chosen}")
+    if pre_rollback_path:
+        print(f"Pre-rollback safety snapshot saved at {pre_rollback_path}")
+    print("Note: Log out and log back in if you disabled or changed GNOME Shell extensions.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Argument Parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="desktopctl",
+        description="Portable Ubuntu GNOME desktop configuration, drift-tracking, and migration CLI.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # status
+    p_status = sub.add_parser("status", help="Read-only dashboard of live desktop vs repo.")
+    p_status.add_argument(
+        "--target-home",
+        default=None,
+        help="Inspect an alternate home directory instead of $HOME.",
+    )
+    p_status.set_defaults(func=cmd_status)
+
+    # diff
+    p_diff = sub.add_parser("diff", help="Read-only unified diff of live desktop vs repo.")
+    p_diff.add_argument(
+        "--exit-code",
+        action="store_true",
+        help="Return exit code 1 when drift is detected.",
+    )
+    p_diff.add_argument(
+        "--target-home",
+        default=None,
+        help="Compare an alternate home directory instead of $HOME.",
+    )
+    p_diff.set_defaults(func=cmd_diff)
+
+    # capture
+    p_cap = sub.add_parser(
+        "capture", help="Capture live desktop changes back into this Git repository."
+    )
+    p_cap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show files that would be updated without writing anything.",
+    )
+    p_cap.add_argument(
+        "--target-home",
+        default=None,
+        help="Capture from an alternate home directory instead of $HOME.",
+    )
+    p_cap.set_defaults(func=cmd_capture)
+
+    # apply
+    p_apply = sub.add_parser(
+        "apply", help="Deploy repo themes, cursors, overlays, configs, scripts, and dconf."
+    )
+    p_apply.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying the target directory or dconf.",
+    )
+    p_apply.add_argument(
+        "--target-home",
+        default=None,
+        help="Deploy into a sandbox directory (automatically skips live dconf & reloads).",
+    )
+    p_apply.add_argument(
+        "--with-monitors",
+        action="store_true",
+        help="Also deploy configs/monitors/monitors.xml.example to ~/.config/monitors.xml.",
+    )
+    p_apply.add_argument(
+        "--no-dconf",
+        action="store_true",
+        help="Skip loading dconf/gnome-desktop.dconf.in.",
+    )
+    p_apply.add_argument(
+        "--force-dconf",
+        action="store_true",
+        help="Force loading dconf even when --target-home is set (use with care).",
+    )
+    p_apply.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="Skip live Fcitx5 and GNOME Shell user-theme CSS reloads.",
+    )
+    p_apply.set_defaults(func=cmd_apply)
+
+    # bootstrap
+    p_boot = sub.add_parser(
+        "bootstrap",
+        help="Full new-machine setup: APT deps, adw-gtk3, Papirus, 9 extensions, Windows fonts, and apply.",
+    )
+    p_boot.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview all bootstrap and apply actions without modifying the system.",
+    )
+    p_boot.add_argument(
+        "--install-apt",
+        action="store_true",
+        help="Install APT packages listed in manifest/components.json via sudo/pkexec.",
+    )
+    p_boot.add_argument(
+        "--import-win-fonts",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        metavar="PATH",
+        help="Import Microsoft fonts from PATH (or auto-detect mounted Windows partitions).",
+    )
+    p_boot.add_argument(
+        "--with-monitors",
+        action="store_true",
+        help="Also deploy configs/monitors/monitors.xml.example to ~/.config/monitors.xml.",
+    )
+    p_boot.add_argument(
+        "--no-dconf",
+        action="store_true",
+        help="Skip loading dconf settings during the final apply step.",
+    )
+    p_boot.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="Skip live Fcitx5 and GNOME Shell reloads during the final apply step.",
+    )
+    p_boot.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download and overwrite already installed upstream themes, icons, and extensions.",
+    )
+    p_boot.set_defaults(func=cmd_bootstrap)
+
+    # rollback
+    p_rb = sub.add_parser(
+        "rollback",
+        help="List or restore a GNOME dconf backup from ~/.config/gnome-backups/.",
+    )
+    p_rb.add_argument(
+        "backup_file",
+        nargs="?",
+        default=None,
+        help="Optional explicit backup .dconf path (defaults to latest snapshot).",
+    )
+    p_rb.add_argument(
+        "--list",
+        action="store_true",
+        help="List available backup files without restoring.",
+    )
+    p_rb.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show which backup would be restored without modifying dconf.",
+    )
+    p_rb.set_defaults(func=cmd_rollback)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
