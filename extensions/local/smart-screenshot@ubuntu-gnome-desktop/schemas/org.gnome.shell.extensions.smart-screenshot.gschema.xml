@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.smart-screenshot"
+          path="/org/gnome/shell/extensions/smart-screenshot/">
+    <key name="trigger-shortcut" type="as">
+      <default>['&lt;Alt&gt;a']</default>
+      <summary>Trigger SmartShot screenshot overlay</summary>
+      <description>Global keybinding to capture the active monitor and open the SmartShot overlay.</description>
+    </key>
+  </schema>
+</schemalist>

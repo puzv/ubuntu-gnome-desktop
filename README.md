@@ -4,8 +4,8 @@
 
 ## 视觉与交互架构
 
-- **顶栏统一扁平胶囊（Flat Unified Top-Bar Capsules）**：通过 `Marble-Capsule-Glass` GNOME Shell 主题统一顶栏胶囊风格，视觉克制、无多余边框噪点。
-- **Liquid Glass 液态玻璃质感**：快捷设置面板（Quick Settings）、弹出菜单、通知中心与底部悬浮 Dock 搭配 `Blur my Shell` 定制 Refraction / Luminosity 渲染管线。
+- **三岛液态水晶胶囊（3-Island Prism Liquid Capsules）+ 统一淡白流光底线（`topbar-liquid-crystal@ubuntu-gnome-desktop`）**：通过本地扩展 `topbar-liquid-crystal@ubuntu-gnome-desktop` 将左/中/右三岛（`#panelLeft` / `#panelCenter` / `#panelRight`）接入 `Blur my Shell` Prism Liquid 液态玻璃渲染管线，并以统一淡白流光底线替代嵌套胶囊；当 `Blur my Shell` 暂停或禁用时，`Marble-Capsule-Glass` 主题自动回落为烟熏微透暗色胶囊（`rgba(14, 18, 28, 0.76)` + `1px` 顶部高光棱边），与下方液态玻璃弹窗和谐衔接。
+- **Prism Liquid 液态棱镜玻璃管线**：快捷设置面板（Quick Settings）、弹出菜单、通知中心与底部悬浮 Dock 搭配 `Blur my Shell` 定制 Prism Liquid 渲染管线（Snell 凸超椭圆边缘折射、光谱色散、`-45°` 对角镜面高光与弹窗逐像素 `adaptive_brightness` 自适应亮度控制）。
 - **1-A 原生窗口架构**：保持 GTK4 / libadwaita 完全原生（严禁写入 `~/.config/gtk-4.0/gtk.css`，避免 GNOME / libadwaita 升级后样式漂移）；GTK3 应用配套 `adw-gtk3-dark` 统一观感。
 - **图标、光标与字体**：`Papirus-Dark` 图标 + `AnyaCursor`（32px）光标 + Windows 经典字体映射（`Microsoft YaHei UI` / `Segoe UI` / `Consolas`）。
 - **Fcitx5 丝滑输入体验**：左右 `Shift` 键直接切换中英文（写入 `[Hotkey/TriggerKeys]`），配套 `caps-direct` Lua 扩展、自定义深浅双主题（`obsidian-slate` / `porcelain-light`）及 `kimpanel@kde.org` 候选框深色液态玻璃补丁。
@@ -18,7 +18,7 @@
 ├── bin/
 │   └── desktopctl                  # 核心 CLI（status / diff / capture / apply / bootstrap / rollback）
 ├── manifest/
-│   └── components.json             # APT 依赖、上游主题/图标、9 个 GNOME 扩展与 Windows 字体清单
+│   └── components.json             # APT 依赖、上游主题/图标、11 个 GNOME 扩展（9 个 EGO + 2 个本地）与 Windows 字体清单
 ├── assets/
 │   └── cursors/                    # AnyaCursor.tar.xz 及 SHA-256 校验文件
 ├── themes/
@@ -26,11 +26,12 @@
 │   ├── Marble-Capsule-Glass-light/ # GNOME Shell 浅色胶囊 + 液态玻璃主题
 │   └── custom-overrides.css        # 主题自定义覆写样式参考
 ├── extensions/
+│   ├── local/                      # 本地 GNOME Shell 扩展（topbar-liquid-crystal / smart-screenshot）
 │   └── overlays/kimpanel@kde.org/  # Kimpanel 候选框 panel.js + stylesheet.css 补丁
 ├── configs/
-│   ├── applications/               # wechat.desktop.in（__HOME__ 模板）
+│   ├── applications/               # chatgpt.desktop（原生 Wayland）与 wechat.desktop.in（__HOME__ 模板）
 │   ├── burn-my-windows/            # 窗口开关特效配置
-│   ├── environment.d/              # PATH、光标主题与 Fcitx5 环境变量
+│   ├── environment.d/              # PATH、光标主题、Wayland 应用默认提示与 Fcitx5 环境变量
 │   ├── fcitx5/                     # Fcitx5 配置、caps-direct Lua 插件与主题
 │   ├── fontconfig/                 # 字体优先级与回退映射
 │   ├── gtk/                        # gtk-3.0 & gtk-4.0 settings.ini（不含 gtk-4.0/gtk.css）
@@ -69,7 +70,7 @@ git diff && git add -A && git commit -m "chore(desktop): sync desktop tweaks"
 ./bin/desktopctl apply               # 自动先备份 dconf，再部署并热重载
 ```
 
-> **提示**：如果 `extensions/overlays/kimpanel@kde.org/panel.js` 有改动，由于 GNOME Shell（Wayland）会在当前会话内缓存扩展 JS 模块，需要**注销并重新登录一次**后生效；其余 CSS、Fcitx5 和 dconf 配置均会自动热重载。
+> **提示**：如果本地 GNOME Shell 扩展（`extensions/local/`）或 `extensions/overlays/kimpanel@kde.org/panel.js` 有改动，由于 GNOME Shell（Wayland）会在当前会话内缓存扩展 JS 模块，需要**注销并重新登录一次**后生效；若改动了 `configs/environment.d/`（光标或 Wayland 环境变量），`apply` 会同步更新当前 `systemd --user` / D-Bus 环境，但 GNOME Shell 及已运行应用同样需要一次**完整注销再登录（或重启）**才能彻底生效；其余 CSS、Fcitx5 和 dconf 配置均会自动热重载。
 
 ## 换新电脑 / 重装系统一键迁移指南
 
@@ -79,7 +80,7 @@ git diff && git add -A && git commit -m "chore(desktop): sync desktop tweaks"
 # 先干跑确认所有步骤（离线预演，不做任何写入）
 ./bin/desktopctl bootstrap --dry-run
 
-# 一键安装 APT 依赖 + adw-gtk3 v6.5 + Papirus 图标 + 9 个 GNOME 扩展 + 应用全部配置
+# 一键安装 APT 依赖 + adw-gtk3 v6.5 + Papirus 图标 + 11 个 GNOME 扩展（9 个 EGO + 2 个本地）+ 应用全部配置
 ./bin/desktopctl bootstrap --install-apt
 ```
 
@@ -94,7 +95,7 @@ git diff && git add -A && git commit -m "chore(desktop): sync desktop tweaks"
   ./bin/desktopctl bootstrap --install-apt --with-monitors
   ```
 - **优雅清理 GTK4 残留**：部署时若检测到残留的 `~/.config/gtk-4.0/gtk.css`，会先备份移动到 `~/.config/gnome-backups/` 而非直接删除。
-- **首次迁移后**：请**注销并重新登录一次 Wayland 会话**，使新安装的 9 个 GNOME Shell 扩展、Kimpanel `panel.js` 补丁以及 `environment.d/999-dev-path.conf` 环境变量全部生效。
+- **首次迁移后**：请**完整注销并重新登录一次 Wayland 会话（或重启）**，使新安装的 11 个 GNOME Shell 扩展（9 个 EGO + `extensions/local/` 本地扩展）、Kimpanel `panel.js` 补丁以及 `environment.d/`（`PATH`、光标主题与 Wayland 应用环境变量）全部生效。
 
 ## 安全回滚与隐私说明
 
