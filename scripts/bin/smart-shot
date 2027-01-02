@@ -49,9 +49,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Import smart_shot.overlay before gi.repository so ensure_gsk_env() sets
     # GSK_RENDERER=opengl and GSK_DEBUG=full-redraw prior to GTK/GSK startup.
-    from smart_shot.overlay import SmartShotApplication, ensure_gsk_env
+    from smart_shot.overlay import SmartShotApplication, ensure_app_identity, ensure_gsk_env
 
     ensure_gsk_env()
+    ensure_app_identity()
     from gi.repository import GLib
 
     app = SmartShotApplication(

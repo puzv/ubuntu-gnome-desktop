@@ -67,6 +67,12 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango
 from PIL import Image
 
+try:
+    gi.require_version("GdkWayland", "4.0")
+    from gi.repository import GdkWayland
+except (ImportError, ValueError):
+    GdkWayland = None
+
 from smart_shot.ipc import (
     CapturePayload,
     ControlSocketServer,
@@ -92,9 +98,21 @@ from smart_shot.model import (
     clamp,
     is_valid_annotation_op,
     render_live_vector_op_patch,
+    resolve_font_file,
 )
 
 APP_ID = "io.github.ubuntu_gnome_desktop.SmartShot"
+_APP_NAME_SET = False
+
+
+def ensure_app_identity() -> None:
+    """Bind Wayland xdg_toplevel app_id / prgname to APP_ID instead of `python3`."""
+    global _APP_NAME_SET
+    if GLib.get_prgname() != APP_ID:
+        GLib.set_prgname(APP_ID)
+    if not _APP_NAME_SET and GLib.get_application_name() != "SmartShot":
+        GLib.set_application_name("SmartShot")
+        _APP_NAME_SET = True
 PREFS_PATH = Path.home() / ".config" / "smart-shot" / "preferences.json"
 DRAG_THRESHOLD_LOGICAL = 6.0
 HANDLE_HIT_RADIUS_LOGICAL = 9.0
@@ -380,14 +398,45 @@ COLOR_PILL_BG = _make_rgba(0.07, 0.09, 0.14, 0.88)
 COLOR_LOUPE_BG = _make_rgba(0.07, 0.09, 0.14, 0.94)
 COLOR_LOUPE_BORDER = _make_rgba(1.0, 1.0, 1.0, 0.65)
 COLOR_TEXT_LIGHT = _make_rgba(0.95, 0.97, 1.0, 0.98)
+FONT_DESC_PILL = Pango.FontDescription.from_string("Consolas 10")
+FONT_DESC_LOUPE = Pango.FontDescription.from_string("Microsoft YaHei UI 8")
 
 
 def _pil_to_gdk_texture(img: Image.Image) -> Gdk.Texture:
     """Convert PIL RGBA image directly into a Gdk.MemoryTexture (no PNG re-encode)."""
-    rgba = img.convert("RGBA")
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
     w, h = rgba.size
     gbytes = GLib.Bytes.new(rgba.tobytes())
     return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8A8, gbytes, w * 4)
+
+
+def _png_bytes_to_rgba_texture(png_bytes: bytes) -> Gdk.Texture:
+    """Decode PNG bytes in C into an R8G8B8A8 Gdk.Texture (preserving opaque_rect=False)."""
+    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(png_bytes))
+    if tex.get_format() != Gdk.MemoryFormat.R8G8B8A8:
+        dl = Gdk.TextureDownloader.new(tex)
+        dl.set_format(Gdk.MemoryFormat.R8G8B8A8)
+        rgba_bytes, stride = dl.download_bytes()
+        tex = Gdk.MemoryTexture.new(
+            tex.get_width(),
+            tex.get_height(),
+            Gdk.MemoryFormat.R8G8B8A8,
+            rgba_bytes,
+            stride,
+        )
+    return tex
+
+
+def _gdk_texture_to_pil_rgba(tex: Gdk.Texture) -> Image.Image:
+    """Materialize a tightly packed PIL RGBA image from a Gdk.Texture (stride-safe)."""
+    dl = Gdk.TextureDownloader.new(tex)
+    dl.set_format(Gdk.MemoryFormat.R8G8B8A8)
+    gbytes, stride = dl.download_bytes()
+    raw = gbytes.get_data()
+    if raw is None:
+        raise RuntimeError("Gdk.TextureDownloader returned empty pixel buffer")
+    w, h = tex.get_width(), tex.get_height()
+    return Image.frombuffer("RGBA", (w, h), raw, "raw", "RGBA", stride, 1).copy()
 
 
 def _bgra_premult_to_gdk_texture(w: int, h: int, raw: bytes) -> Gdk.Texture:
@@ -486,6 +535,9 @@ class SmartShotWindow(Gtk.Window):
         self._cached_loupe_tex: Gdk.Texture | None = None
         self._cached_loupe_rgb: tuple[int, int, int] = (0, 0, 0)
         self._scroll_accum: float = 0.0
+        self._graphics_warmed: bool = False
+        self._lazy_source_idle_id: int = 0
+        self._gc_idle_id: int = 0
 
         self.hovered_box: PixelBox | None = None
         self.selection: PixelBox | None = None
@@ -539,13 +591,75 @@ class SmartShotWindow(Gtk.Window):
                 self.text_view_css,
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
             )
+        self.connect("realize", lambda *_args: self._apply_wayland_app_id())
         self.connect("destroy", lambda *_args: self.cleanup_providers())
         self.fixed.put(self.text_view, 0, 0)
 
         self._install_controllers()
 
+    def _apply_wayland_app_id(self) -> None:
+        surf = self.get_surface()
+        if surf is None:
+            return
+        if GdkWayland is not None and isinstance(surf, GdkWayland.WaylandToplevel):
+            surf.set_application_id(APP_ID)
+        elif hasattr(surf, "set_application_id"):
+            surf.set_application_id(APP_ID)
+
+    def _cancel_idle_tasks(self) -> None:
+        if self._lazy_source_idle_id:
+            GLib.source_remove(self._lazy_source_idle_id)
+            self._lazy_source_idle_id = 0
+        if self._gc_idle_id:
+            GLib.source_remove(self._gc_idle_id)
+            self._gc_idle_id = 0
+
+    def warmup_graphics(self) -> bool:
+        """Pre-realize GskGLRenderer, compile GSK shaders, and warm Pango/fontconfig offscreen."""
+        if self._graphics_warmed or self.state != "IDLE" or Gdk.Display.get_default() is None:
+            return False
+        self._graphics_warmed = True
+        try:
+            if not self.get_realized():
+                self.realize()
+            self._apply_wayland_app_id()
+            native = self.get_native()
+            ren = native.get_renderer() if native is not None else None
+            if ren is not None:
+                dummy_bytes = GLib.Bytes.new(b"\x20\x24\x30\xff" * (16 * 16))
+                dummy_tex = Gdk.MemoryTexture.new(
+                    16, 16, Gdk.MemoryFormat.R8G8B8A8, dummy_bytes, 16 * 4
+                )
+                snap = Gtk.Snapshot.new()
+                snap.save()
+                snap.scale(0.8, 0.8)
+                snap.append_texture(dummy_tex, _make_rect(0.0, 0.0, 16.0, 16.0))
+                snap.restore()
+                snap.append_color(COLOR_SCRIM, _make_rect(0.0, 0.0, 16.0, 4.0))
+                rr = _make_rounded_rect(1.0, 1.0, 12.0, 10.0, 3.0)
+                snap.append_border(
+                    rr,
+                    [1.5, 1.5, 1.5, 1.5],
+                    [COLOR_ACCENT, COLOR_ACCENT, COLOR_ACCENT, COLOR_ACCENT],
+                )
+                snap.push_rounded_clip(rr)
+                snap.append_color(COLOR_PILL_BG, _make_rect(1.0, 1.0, 12.0, 10.0))
+                snap.pop()
+                for desc in (FONT_DESC_PILL, FONT_DESC_LOUPE):
+                    layout = self.canvas.create_pango_layout("2560 × 1440 px · 左键选定")
+                    layout.set_font_description(desc)
+                    snap.append_layout(layout, COLOR_TEXT_LIGHT)
+                node = snap.to_node()
+                if node is not None:
+                    _ = ren.render_texture(node, _make_rect(0.0, 0.0, 16.0, 16.0))
+            resolve_font_file(self.text_font_family)
+        except Exception as exc:
+            print(f"[smart-shot] Background graphics warmup warning: {exc}", file=sys.stderr)
+        return False
+
     def cleanup_providers(self) -> None:
-        """Idempotently unregister per-window display CSS providers."""
+        """Idempotently unregister per-window display CSS providers and idle callbacks."""
+        self._cancel_idle_tasks()
         display = self._text_view_css_display
         if display is not None:
             self._text_view_css_display = None
@@ -709,13 +823,22 @@ class SmartShotWindow(Gtk.Window):
     # ------------------------------------------------------------------
 
     def begin_session(self, payload: CapturePayload, png_bytes: bytes) -> None:
+        self._cancel_idle_tasks()
+        source_img: Image.Image | None = None
+        tex: Gdk.Texture | None = None
         try:
-            source_img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-        except Exception as exc:
-            print(f"[smart-shot] Failed to decode capture PNG: {exc}", file=sys.stderr)
-            return
+            tex = _png_bytes_to_rgba_texture(png_bytes)
+            pixel_w = tex.get_width()
+            pixel_h = tex.get_height()
+        except Exception:
+            try:
+                source_img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+                pixel_w, pixel_h = source_img.size
+                tex = _pil_to_gdk_texture(source_img)
+            except Exception as exc:
+                print(f"[smart-shot] Failed to decode capture PNG: {exc}", file=sys.stderr)
+                return
 
-        pixel_w, pixel_h = source_img.size
         lb_x, lb_y, lb_w, lb_h = payload.logical_bounds
         self.monitor_scale = payload.scale if payload.scale > 0 else 1.0
         if lb_w <= 0 or lb_h <= 0:
@@ -724,8 +847,15 @@ class SmartShotWindow(Gtk.Window):
 
         self.mapper = CoordinateMapper(lb_w, lb_h, pixel_w, pixel_h)
         self.snapper = WindowSnapper(self.mapper, payload.windows_topmost_first)
-        self.doc = AnnotationDocument(source_img)
-        self.display_texture = _pil_to_gdk_texture(source_img)
+        if source_img is not None:
+            self.doc = AnnotationDocument(source_img)
+        else:
+            assert tex is not None
+            self.doc = AnnotationDocument(
+                pixel_size=(pixel_w, pixel_h),
+                source_loader=lambda t=tex: _gdk_texture_to_pil_rgba(t),
+            )
+        self.display_texture = tex
         self._cached_loupe_key = None
         self._cached_loupe_tex = None
         self._scroll_accum = 0.0
@@ -754,9 +884,37 @@ class SmartShotWindow(Gtk.Window):
             self.fullscreen()
 
         self.set_visible(True)
+        self._apply_wayland_app_id()
         self.present()
         self.canvas.grab_focus()
         self.canvas.queue_draw()
+
+        if source_img is None:
+            self._lazy_source_idle_id = GLib.idle_add(
+                self._prewarm_doc_source_idle, priority=GLib.PRIORITY_LOW
+            )
+
+    def _prewarm_doc_source_idle(self) -> bool:
+        self._lazy_source_idle_id = 0
+        if self.state != "IDLE" and self.doc is not None:
+            try:
+                _ = self.doc.source
+            except Exception as exc:
+                print(
+                    f"[smart-shot] Deferred PIL source materialization failed: {exc}",
+                    file=sys.stderr,
+                )
+        return False
+
+    def _run_idle_gc(self) -> bool:
+        self._gc_idle_id = 0
+        if self.state == "IDLE":
+            gc.collect()
+        return False
+
+    def _schedule_idle_gc(self) -> None:
+        if not self._gc_idle_id:
+            self._gc_idle_id = GLib.idle_add(self._run_idle_gc, priority=GLib.PRIORITY_LOW)
 
     def _find_target_monitor(
         self, lb_x: float, lb_y: float, lb_w: float, lb_h: float, mon_idx: int
@@ -794,6 +952,9 @@ class SmartShotWindow(Gtk.Window):
     def dismiss(self) -> None:
         if self.state == "IDLE" and not self.get_visible():
             return
+        if self._lazy_source_idle_id:
+            GLib.source_remove(self._lazy_source_idle_id)
+            self._lazy_source_idle_id = 0
         self._cancel_text_editor()
         self.toolbar.set_visible(False)
         self.state = "IDLE"
@@ -811,8 +972,9 @@ class SmartShotWindow(Gtk.Window):
         self.mapper = None
         self.selection = None
         self.hovered_box = None
-        gc.collect()
-        if not self.app.daemon_mode:
+        if self.app.daemon_mode:
+            self._schedule_idle_gc()
+        else:
             self.app.quit()
 
     # ------------------------------------------------------------------
@@ -1635,7 +1797,7 @@ class SmartShotWindow(Gtk.Window):
         else:
             text_str = f"{pw} × {ph} px"
         layout = self.canvas.create_pango_layout(text_str)
-        layout.set_font_description(Pango.FontDescription.from_string("Consolas 10"))
+        layout.set_font_description(FONT_DESC_PILL)
         ink_w, ink_h = layout.get_pixel_size()
         pad_x, pad_y = 8.0, 4.0
         box_w = float(ink_w) + pad_x * 2.0
@@ -1735,7 +1897,7 @@ class SmartShotWindow(Gtk.Window):
         if self.state == "HOVER":
             footer_text += "\n左键选定 · 右键取消"
         layout = self.canvas.create_pango_layout(footer_text)
-        layout.set_font_description(Pango.FontDescription.from_string("Microsoft YaHei UI 8"))
+        layout.set_font_description(FONT_DESC_LOUPE)
         snapshot.save()
         pt = Graphene.Point()
         pt.x = bx + 6.0
@@ -1761,6 +1923,7 @@ class SmartShotApplication(Adw.Application):
             if preview_image is not None
             else Gio.ApplicationFlags.FLAGS_NONE
         )
+        ensure_app_identity()
         super().__init__(application_id=APP_ID, flags=flags)
         self.daemon_mode = daemon_mode
         self.preview_image = preview_image
@@ -1768,10 +1931,12 @@ class SmartShotApplication(Adw.Application):
         self.overlay_window: SmartShotWindow | None = None
         self.ipc_server: ControlSocketServer | None = None
         self.io_watch_id: int = 0
+        self._warmup_idle_id: int = 0
         self.last_clipboard_provider: Gdk.ContentProvider | None = None
         self._css_loaded = False
 
     def do_startup(self) -> None:
+        ensure_app_identity()
         Adw.Application.do_startup(self)
         if not self._css_loaded:
             display = Gdk.Display.get_default()
@@ -1797,12 +1962,19 @@ class SmartShotApplication(Adw.Application):
             self.io_watch_id = GLib.io_add_watch(
                 fd, GLib.IOCondition.IN, self._on_socket_readable
             )
+            self._warmup_idle_id = GLib.idle_add(self._on_warmup_idle)
+
+    def _on_warmup_idle(self) -> bool:
+        self._warmup_idle_id = 0
+        if self.overlay_window is not None:
+            self.overlay_window.warmup_graphics()
+        return False
 
     def do_activate(self) -> None:
         if self.preview_image is not None and self.overlay_window is not None:
             png_bytes = self.preview_image.read_bytes()
-            img = Image.open(io.BytesIO(png_bytes))
-            pw, ph = img.size
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                pw, ph = img.size
             display = Gdk.Display.get_default()
             lw, lh = float(pw), float(ph)
             scale = 1.0
@@ -1825,6 +1997,9 @@ class SmartShotApplication(Adw.Application):
             self.overlay_window.begin_session(payload, png_bytes)
 
     def do_shutdown(self) -> None:
+        if self._warmup_idle_id:
+            GLib.source_remove(self._warmup_idle_id)
+            self._warmup_idle_id = 0
         if self.io_watch_id:
             GLib.source_remove(self.io_watch_id)
             self.io_watch_id = 0

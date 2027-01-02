@@ -1,0 +1,52 @@
+# Liquid Crystal minimal prompt for Starship
+
+"$schema" = 'https://starship.rs/config-schema.json'
+
+add_newline = false
+
+format = """
+[](fg:#0c4a6e)\
+$directory\
+[](fg:#0c4a6e)\
+$git_branch\
+$git_status\
+$cmd_duration\
+$line_break\
+$character"""
+
+[directory]
+style = "bg:#0c4a6e fg:#e0f2fe bold"
+format = "[ $path ]($style)"
+truncation_length = 3
+truncation_symbol = "…/"
+read_only = " 󰌾"
+read_only_style = "bg:#0c4a6e fg:#fca5a5"
+
+[git_branch]
+symbol = ""
+style = "bg:#312e81 fg:#e0e7ff bold"
+format = " [](fg:#312e81)[ $symbol $branch ]($style)[](fg:#312e81)"
+
+[git_status]
+style = "fg:#38bdf8 bold"
+format = '([ \[$all_status$ahead_behind\]]($style))'
+conflicted = "="
+ahead = "⇡${count}"
+behind = "⇣${count}"
+diverged = "⇕⇡${ahead_count}⇣${behind_count}"
+untracked = "?"
+stashed = "$"
+modified = "!"
+staged = "+"
+renamed = "»"
+deleted = "✘"
+
+[cmd_duration]
+min_time = 2000
+style = "fg:#94a3b8"
+format = " [󱦟 $duration]($style)"
+
+[character]
+success_symbol = "[❯](bold #38bdf8)"
+error_symbol = "[❯](bold #f87171)"
+vimcmd_symbol = "[❮](bold #818cf8)"

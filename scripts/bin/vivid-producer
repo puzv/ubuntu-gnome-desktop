@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Wrapper to launch Vivid Wallpaper Producer from extracted AppImage (no libfuse2 required).
+set -euo pipefail
+
+APPRUN="$HOME/.local/opt/vivid/AppRun"
+APPIMAGE="$HOME/.local/bin/Vivid.AppImage"
+
+if [ -x "$APPRUN" ]; then
+    exec "$APPRUN" "$@"
+fi
+
+if [ -x "$APPIMAGE" ]; then
+    export APPIMAGE_EXTRACT_AND_RUN=1
+    exec "$APPIMAGE" "$@"
+fi
+
+echo "Vivid producer not installed at $APPRUN or $APPIMAGE; run ./bin/desktopctl bootstrap." >&2
+exit 1

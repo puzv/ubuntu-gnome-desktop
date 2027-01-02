@@ -57,7 +57,8 @@ export default class SmartScreenshotExtension extends Extension {
                 return;
 
             try {
-                win.make_above();
+                if (!win.is_fullscreen())
+                    win.make_above();
             } catch (_e) {
                 // Ignore if compositor restricts make_above on fullscreen
             }

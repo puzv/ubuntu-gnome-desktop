@@ -15,8 +15,8 @@ import functools
 import io
 import math
 import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Sequence
 
 import cairo
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -592,18 +592,59 @@ def _scale_op(op: AnnotationOp, offset_x: float, offset_y: float, scale: float) 
 class AnnotationDocument:
     """Immutable background image + ordered annotation operations + undo/redo."""
 
-    def __init__(self, source_image: Image.Image) -> None:
-        self.source: Image.Image = source_image.convert("RGBA")
+    def __init__(
+        self,
+        source_image: Image.Image | None = None,
+        *,
+        pixel_size: tuple[int, int] | None = None,
+        source_loader: Callable[[], Image.Image] | None = None,
+    ) -> None:
+        if source_image is not None:
+            self._source: Image.Image | None = (
+                source_image if source_image.mode == "RGBA" else source_image.convert("RGBA")
+            )
+            self._width, self._height = self._source.size
+            self._source_loader: Callable[[], Image.Image] | None = None
+        else:
+            if (
+                pixel_size is None
+                or len(pixel_size) != 2
+                or int(pixel_size[0]) <= 0
+                or int(pixel_size[1]) <= 0
+                or source_loader is None
+            ):
+                raise ValueError(
+                    "AnnotationDocument requires source_image or positive pixel_size + source_loader"
+                )
+            self._width = int(pixel_size[0])
+            self._height = int(pixel_size[1])
+            self._source = None
+            self._source_loader = source_loader
         self.ops: list[AnnotationOp] = []
         self.redo_stack: list[AnnotationOp] = []
 
     @property
+    def source(self) -> Image.Image:
+        if self._source is None:
+            if self._source_loader is None:
+                raise RuntimeError("AnnotationDocument source loader unavailable")
+            loaded = self._source_loader()
+            rgba = loaded if loaded.mode == "RGBA" else loaded.convert("RGBA")
+            if rgba.size != (self._width, self._height):
+                raise ValueError(
+                    f"Loaded source image size {rgba.size} != expected {(self._width, self._height)}"
+                )
+            self._source = rgba
+            self._source_loader = None
+        return self._source
+
+    @property
     def width(self) -> int:
-        return self.source.width
+        return self._width
 
     @property
     def height(self) -> int:
-        return self.source.height
+        return self._height
 
     def push(self, op: AnnotationOp) -> None:
         self.ops.append(op)

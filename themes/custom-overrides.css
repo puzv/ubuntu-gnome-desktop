@@ -198,17 +198,17 @@
 }
 /* High-contrast Kimpanel CJK candidate popup on Prism Liquid Glass */
 .popup-menu-content.kimpanel-popup-content {
-  padding: 5px;
+  padding: 4px;
   background-color: rgba(14, 18, 28, 0.88);
-  border-radius: 17px;
+  border-radius: 18px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.38);
   color: #f8fafc;
 }
 .bms-popup-blurred.popup-menu-content.kimpanel-popup-content {
-  padding: 5px !important;
-  background-color: rgba(10, 14, 22, 0.16) !important;
-  border-radius: 17px !important;
+  padding: 4px !important;
+  background-color: transparent !important;
+  border-radius: 18px !important;
   border-color: transparent !important;
   box-shadow: none !important;
   color: #f8fafc !important;
@@ -220,27 +220,27 @@
   padding: 4px 8px !important;
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item {
-  border-radius: 12px !important;
-  padding: 6px 9px !important;
-  margin: 0 1px !important;
+  border-radius: 14px !important;
+  padding: 6px 10px !important;
+  margin: 0 !important;
   border: none !important;
   background-color: transparent !important;
   box-shadow: none !important;
   color: #f8fafc !important;
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:hover {
-  border-radius: 12px !important;
+  border-radius: 14px !important;
   background-color: rgba(255, 255, 255, 0.15) !important;
   box-shadow: none !important;
   color: #ffffff !important;
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:active,
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:active:hover {
-  border-radius: 12px !important;
-  background-color: rgba(37, 99, 235, 0.94) !important;
+  border-radius: 14px !important;
+  background-color: rgba(37, 99, 235, 0.90) !important;
   color: #ffffff !important;
   font-weight: 600 !important;
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22) !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.28) !important;
 }
 /* Smoked fallback on bottom floating Dock (BMS .dark-dash/.borderless-dash weight-9 yields pure Prism Liquid when active) */
 #dashtodockContainer #dash .dash-background,

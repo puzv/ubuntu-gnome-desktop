@@ -928,6 +928,192 @@ class SmartShotModelTest(unittest.TestCase):
         self.assertTrue(result["w2_cleaned_after_destroy"])
         self.assertTrue(result["w2_idempotent"])
 
+    def test_wayland_app_identity_warmup_and_fast_lazy_session_startup(self) -> None:
+        bmw_profile = (
+            REPO_ROOT / "configs" / "burn-my-windows" / "profiles" / "smart-shot-no-effect.conf"
+        ).read_text(encoding="utf-8")
+        self.assertIn("fire-enable-effect=false", bmw_profile)
+        self.assertIn("glide-enable-effect=false", bmw_profile)
+
+        # 1. Lazy AnnotationDocument must not invoke source_loader on geometry queries
+        loader_calls = 0
+        expected_src = Image.new("RGBA", (64, 48), (12, 34, 56, 255))
+        expected_src.putpixel((10, 20), (200, 100, 50, 255))
+
+        def _load_src() -> Image.Image:
+            nonlocal loader_calls
+            loader_calls += 1
+            return expected_src
+
+        lazy_doc = AnnotationDocument(pixel_size=(64, 48), source_loader=_load_src)
+        self.assertEqual((lazy_doc.width, lazy_doc.height), (64, 48))
+        self.assertEqual(loader_calls, 0)
+        crop_out = lazy_doc.export_cropped_image(PixelBox(0, 0, 64, 48), export_scale=1)
+        self.assertEqual(loader_calls, 1)
+        self.assertEqual(crop_out.tobytes(), expected_src.tobytes())
+        # Second access reuses cached source without calling loader again
+        self.assertEqual(lazy_doc.source.getpixel((10, 20)), (200, 100, 50, 255))
+        self.assertEqual(loader_calls, 1)
+
+        with self.assertRaises(ValueError):
+            AnnotationDocument(pixel_size=(0, 48), source_loader=_load_src)
+        bad_size_doc = AnnotationDocument(
+            pixel_size=(32, 32), source_loader=lambda: Image.new("RGBA", (16, 16), (0, 0, 0, 255))
+        )
+        with self.assertRaises(ValueError):
+            _ = bad_size_doc.source
+
+        try:
+            import gi
+
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Gdk", "4.0")
+            gi.require_version("Adw", "1")
+            from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+        except (ImportError, ValueError):
+            self.skipTest("GTK4 unavailable")
+
+        from smart_shot.overlay import (
+            APP_ID,
+            SmartShotWindow,
+            _gdk_texture_to_pil_rgba,
+            _make_rect,
+            _png_bytes_to_rgba_texture,
+            ensure_app_identity,
+        )
+
+        with warnings.catch_warnings(record=True) as id_warnings:
+            warnings.simplefilter("always")
+            ensure_app_identity()
+            ensure_app_identity()
+        self.assertEqual(
+            [str(w.message) for w in id_warnings if "g_set_application_name" in str(w.message)],
+            [],
+        )
+        self.assertEqual(GLib.get_prgname(), APP_ID)
+        self.assertEqual(GLib.get_application_name(), "SmartShot")
+
+        # 2. Both 3-channel RGB and 4-channel RGBA PNGs normalize to non-opaque R8G8B8A8
+        for mode in ("RGB", "RGBA"):
+            src_im = Image.new(mode, (40, 24))
+            px = src_im.load()
+            assert px is not None
+            for y in range(24):
+                for x in range(40):
+                    r = (x * 6) % 256
+                    g = (y * 10) % 256
+                    b = ((x + y) * 3) % 256
+                    px[x, y] = (r, g, b) if mode == "RGB" else (r, g, b, 255)
+            buf = io.BytesIO()
+            src_im.save(buf, format="PNG")
+            tex = _png_bytes_to_rgba_texture(buf.getvalue())
+            self.assertEqual(tex.get_format(), Gdk.MemoryFormat.R8G8B8A8)
+            snap = Gtk.Snapshot.new()
+            snap.append_texture(tex, _make_rect(0.0, 0.0, 40.0, 24.0))
+            node = snap.to_node()
+            self.assertIsNotNone(node)
+            assert node is not None
+            self.assertFalse(
+                node.get_opaque_rect()[0],
+                f"_png_bytes_to_rgba_texture({mode}) must keep GskTextureNode non-opaque",
+            )
+            roundtrip = _gdk_texture_to_pil_rgba(tex)
+            self.assertEqual(roundtrip.tobytes(), src_im.convert("RGBA").tobytes())
+
+        # 3. Padded rowstride (stride = w * 4 + 16) decodes without scanline drift
+        pw, ph = 13, 7
+        padded_stride = pw * 4 + 16
+        raw_padded = bytearray()
+        expected_tight = bytearray()
+        for y in range(ph):
+            for x in range(pw):
+                pixel = bytes([(x * 19) % 256, (y * 31) % 256, (x + y) % 256, 255])
+                raw_padded.extend(pixel)
+                expected_tight.extend(pixel)
+            raw_padded.extend(b"\xde\xad\xbe\xef" * 4)
+        padded_tex = Gdk.MemoryTexture.new(
+            pw, ph, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new(bytes(raw_padded)), padded_stride
+        )
+        decoded_padded = _gdk_texture_to_pil_rgba(padded_tex)
+        self.assertEqual(decoded_padded.size, (pw, ph))
+        self.assertEqual(decoded_padded.tobytes(), bytes(expected_tight))
+
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
+            self.skipTest("No graphical display available for warmup/snapshot probe")
+
+        # 4. Background warmup realizes GLRenderer invisibly + initial HOVER snapshot stays lazy
+        result: dict[str, object] = {}
+
+        class _WarmupProbeApp(Adw.Application):
+            def __init__(self) -> None:
+                ensure_app_identity()
+                super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+                self.daemon_mode = False
+                self.last_clipboard_provider = None
+
+            def do_activate(self) -> None:
+                win = SmartShotWindow(self)  # type: ignore[arg-type]
+                try:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", DeprecationWarning)
+                        win.warmup_graphics()
+                        win.warmup_graphics()  # idempotent
+                        result["realized"] = win.get_realized()
+                        result["visible_after_warmup"] = win.get_visible()
+                        result["mapped_after_warmup"] = win.get_mapped()
+                        native = win.get_native()
+                        result["has_renderer"] = (
+                            native is not None and native.get_renderer() is not None
+                        )
+                        result["prgname"] = GLib.get_prgname()
+
+                        # Initial HOVER snapshot with lazy AnnotationDocument must not invoke loader
+                        snap_loader_calls = 0
+
+                        def _snap_loader() -> Image.Image:
+                            nonlocal snap_loader_calls
+                            snap_loader_calls += 1
+                            return expected_src
+
+                        buf = io.BytesIO()
+                        expected_src.save(buf, format="PNG")
+                        tex = _png_bytes_to_rgba_texture(buf.getvalue())
+                        win.doc = AnnotationDocument(pixel_size=(64, 48), source_loader=_snap_loader)
+                        win.display_texture = tex
+                        win.mapper = CoordinateMapper(64.0, 48.0, 64, 48)
+                        win.hovered_box = PixelBox(0, 0, 64, 48)
+                        win.state = "HOVER"
+                        win.pointer_inside = False
+
+                        snap = Gtk.Snapshot.new()
+                        win.on_snapshot(snap, 64.0, 48.0)
+                        result["snapshot_has_node"] = snap.to_node() is not None
+                        result["loader_calls_after_first_snapshot"] = snap_loader_calls
+
+                    scripts_prefix = str((REPO_ROOT / "scripts").resolve())
+                    result["deprecations"] = [
+                        f"{w.filename}:{w.lineno}: {w.message}"
+                        for w in caught
+                        if issubclass(w.category, DeprecationWarning)
+                        and os.path.abspath(w.filename).startswith(scripts_prefix)
+                    ]
+                except Exception as exc:
+                    result["error"] = repr(exc)
+                finally:
+                    win.destroy()
+                    self.quit()
+
+        _WarmupProbeApp().run([])
+        self.assertNotIn("error", result, f"Warmup probe failed: {result.get('error')}")
+        self.assertTrue(result["realized"])
+        self.assertFalse(result["visible_after_warmup"])
+        self.assertFalse(result["mapped_after_warmup"])
+        self.assertTrue(result["has_renderer"])
+        self.assertEqual(result["prgname"], APP_ID)
+        self.assertTrue(result["snapshot_has_node"])
+        self.assertEqual(result["loader_calls_after_first_snapshot"], 0)
+        self.assertEqual(result["deprecations"], [])
+
     def test_parse_rejects_non_finite_floats(self) -> None:
         for bad_json in (
             b'{"version":1,"action":"capture","session":"valid_123456","logical_bounds":[0,0,NaN,100],"pixel_size":[100,100]}',

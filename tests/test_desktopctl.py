@@ -38,7 +38,9 @@ EXPECTED_EXTENSION_UUIDS = {
     "rounded-window-corners@fxgn",
     "smart-screenshot@ubuntu-gnome-desktop",
     "topbar-liquid-crystal@ubuntu-gnome-desktop",
+    "tray-double-click@ubuntu-gnome-desktop",
     "user-theme@gnome-shell-extensions.gcampax.github.com",
+    "vivid-consumer-gnome@rikka.local",
 }
 
 FORBIDDEN_FILENAMES = {"user.dict", "user.history", "cached_layouts"}
@@ -269,7 +271,14 @@ class DesktopCtlTest(unittest.TestCase):
                 ".config/burn-my-windows/profiles/default.conf",
                 ".config/burn-my-windows/profiles/wechat-no-effect.conf",
                 ".config/burn-my-windows/profiles/smart-shot-no-effect.conf",
+                ".config/burn-my-windows/profiles/vivid-no-effect.conf",
+                ".local/share/org.gnome.Ptyxis/palettes/LiquidCrystal.palette",
+                ".config/starship.toml",
+                ".config/fastfetch/config.jsonc",
+                ".config/bash/liquid-terminal.sh",
                 ".config/systemd/user/smart-shot.service",
+                ".config/systemd/user/vivid-producer.service",
+                ".local/share/applications/vivid-wallpaper.desktop",
                 ".local/lib/smart_shot/__init__.py",
                 ".local/lib/smart_shot/model.py",
                 ".local/lib/smart_shot/ipc.py",
@@ -279,6 +288,9 @@ class DesktopCtlTest(unittest.TestCase):
                 ".local/share/gnome-shell/extensions/smart-screenshot@ubuntu-gnome-desktop/schemas/org.gnome.shell.extensions.smart-screenshot.gschema.xml",
                 ".local/share/gnome-shell/extensions/topbar-liquid-crystal@ubuntu-gnome-desktop/metadata.json",
                 ".local/share/gnome-shell/extensions/topbar-liquid-crystal@ubuntu-gnome-desktop/extension.js",
+                ".local/share/gnome-shell/extensions/tray-double-click@ubuntu-gnome-desktop/metadata.json",
+                ".local/share/gnome-shell/extensions/tray-double-click@ubuntu-gnome-desktop/extension.js",
+                ".local/share/gnome-shell/extensions/tray-double-click@ubuntu-gnome-desktop/matcher.js",
                 ".config/fcitx5/config",
                 ".config/fcitx5/profile",
                 ".config/fcitx5/conf/classicui.conf",
@@ -326,7 +338,13 @@ class DesktopCtlTest(unittest.TestCase):
             )
 
             # Executable scripts
-            for script_name in ("wechat-smart-launch", "smart-shot", "restore-gnome-default.sh"):
+            for script_name in (
+                "wechat-smart-launch",
+                "smart-shot",
+                "vivid-producer",
+                "vivid-open-ui",
+                "restore-gnome-default.sh",
+            ):
                 sp = sandbox / ".local" / "bin" / script_name
                 self.assertTrue(sp.is_file(), f"Missing deployed script: {sp}")
                 self.assertTrue(os.access(sp, os.X_OK), f"Script not executable: {sp}")
@@ -703,6 +721,48 @@ class DesktopCtlTest(unittest.TestCase):
             GLib.VariantType.new("a{sa{sv}}"), bms["pipelines"], None, None
         )
         self.assertEqual(variant.print_(False), bms["pipelines"])
+
+        # Enforce exact single-wrapped GVariant child types across EVERY pipeline:
+        # PyGObject .unpack() recursively strips nested 'v' wrappers, masking <<{...}>>
+        # double-wrapping that crashes Blur my Shell's GJS unpack_pipelines().
+        for idx in range(variant.n_children()):
+            p_entry = variant.get_child_value(idx)
+            p_id = p_entry.get_child_value(0).get_string()
+            p_dict = p_entry.get_child_value(1)
+            effects_av = p_dict.lookup_value("effects", None)
+            self.assertIsNotNone(effects_av, f"Pipeline {p_id!r} missing effects array")
+            self.assertEqual(
+                effects_av.get_type_string(),
+                "av",
+                f"Pipeline {p_id!r} effects must have GVariant type 'av'",
+            )
+            for eff_idx in range(effects_av.n_children()):
+                eff_box = effects_av.get_child_value(eff_idx)
+                eff_inner = eff_box.get_variant()
+                self.assertEqual(
+                    eff_inner.get_type_string(),
+                    "a{sv}",
+                    f"Pipeline {p_id!r} effect[{eff_idx}] must be single-wrapped 'a{{sv}}', "
+                    f"got {eff_inner.get_type_string()!r}",
+                )
+                params_dict = eff_inner.lookup_value("params", None)
+                if params_dict is not None:
+                    self.assertEqual(
+                        params_dict.get_type_string(),
+                        "a{sv}",
+                        f"Pipeline {p_id!r} effect[{eff_idx}].params must be 'a{{sv}}'",
+                    )
+                    for param_idx in range(params_dict.n_children()):
+                        param_entry = params_dict.get_child_value(param_idx)
+                        param_key = param_entry.get_child_value(0).get_string()
+                        param_val = param_entry.get_child_value(1).get_variant()
+                        self.assertNotEqual(
+                            param_val.get_type_string(),
+                            "v",
+                            f"Pipeline {p_id!r} effect[{eff_idx}].params[{param_key!r}] "
+                            "must not be double-wrapped in 'v'",
+                        )
+
         pipelines = variant.unpack()
 
         self.assertIn("pipeline_liquid_glass_menu", pipelines)
@@ -711,14 +771,40 @@ class DesktopCtlTest(unittest.TestCase):
         self.assertEqual(menu_types, ["adaptive_brightness", "luminosity", "refraction"])
         self.assertNotIn("noise", menu_types)
 
+        for css_path, css_text in (
+            (kimpanel_css_path, kimpanel_css_text),
+            (overrides_path, overrides_text),
+        ):
+            k_no_comments = re.sub(r"/\*.*?\*/", "", css_text, flags=re.S)
+            k_blurred = [
+                m.group(1)
+                for m in re.finditer(
+                    r"\.bms-popup-blurred\.popup-menu-content\.kimpanel-popup-content\s*\{([^{}]+)\}",
+                    k_no_comments,
+                )
+            ]
+            self.assertTrue(
+                k_blurred,
+                f"Missing blurred Kimpanel popup rule in {css_path}",
+            )
+            self.assertRegex(
+                k_blurred[0],
+                r"background-color\s*:\s*transparent\s*!important\s*;",
+                f"Blurred Kimpanel popup in {css_path} must keep background-color transparent !important so BMS specular rim is unobstructed",
+            )
+
         menu_adapt = menu_effects[0]["params"]
-        self.assertIs(menu_adapt["auto"], False)
+        self.assertIs(menu_adapt["auto"], True)
         self.assertIs(type(menu_adapt["mode"]), int)
-        self.assertEqual(menu_adapt["mode"], 1)
+        self.assertEqual(menu_adapt["mode"], 0)
         self.assertEqual(menu_adapt["min_brightness"], 0.0)
+        self.assertLessEqual(menu_adapt["max_brightness"], 0.26)
 
         menu_refr = menu_effects[2]["params"]
-        self.assertEqual(menu_refr["edge_shadow"], 0.0)
+        self.assertGreater(menu_refr["edge_shadow"], 0.0)
+        self.assertLessEqual(menu_refr["edge_shadow"], 0.4)
+        self.assertLessEqual(menu_refr["rim_width"], 1.35)
+        self.assertGreaterEqual(menu_refr["tint"], 0.20)
         self.assertGreater(menu_refr["refraction_style"], 0.5)
         self.assertEqual(menu_refr["fresnel_angle"], -45.0)
 
@@ -913,6 +999,7 @@ class DesktopCtlTest(unittest.TestCase):
         profiles_to_check = (
             ("wechat-no-effect.conf", {"wechat", "wechatappex"}),
             ("smart-shot-no-effect.conf", {"io.github.ubuntu_gnome_desktop.smartshot", "smart-shot"}),
+            ("vivid-no-effect.conf", {"vivid", "vivid-consumer-gnome", "io.github.ayasa520.vivid"}),
         )
         for fname, expected_apps in profiles_to_check:
             profile_path = REPO_ROOT / "configs" / "burn-my-windows" / "profiles" / fname
@@ -1225,19 +1312,24 @@ echo "MALFORMED_AND_DEFAULT_OK"
 
     def test_shell_scripts_and_gschemas_valid(self) -> None:
         if shutil.which("bash"):
-            script_path = REPO_ROOT / "scripts" / "bin" / "restore-gnome-default.sh"
-            self.assertTrue(script_path.is_file(), f"Missing {script_path}")
-            res = subprocess.run(
-                ["bash", "-n", str(script_path)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"bash -n failed for {script_path}:\n{res.stdout}\n{res.stderr}",
-            )
+            for script_path in (
+                REPO_ROOT / "scripts" / "bin" / "restore-gnome-default.sh",
+                REPO_ROOT / "scripts" / "bin" / "vivid-producer",
+                REPO_ROOT / "scripts" / "bin" / "vivid-open-ui",
+                REPO_ROOT / "configs" / "bash" / "liquid-terminal.sh",
+            ):
+                self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+                res = subprocess.run(
+                    ["bash", "-n", str(script_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"bash -n failed for {script_path}:\n{res.stdout}\n{res.stderr}",
+                )
 
         if shutil.which("glib-compile-schemas"):
             local_ext_root = REPO_ROOT / "extensions" / "local"
@@ -2101,6 +2193,323 @@ echo "MALFORMED_AND_DEFAULT_OK"
             self.assertEqual(rc, 1)
             self.assertIn("preview image not found", err_buf.getvalue())
             self.assertIn(str(missing_png), err_buf.getvalue())
+
+    def test_beautification_and_vivid_invariants(self) -> None:
+        """Verify Papirus-Dark-Cyan child theme, bashrc hook idempotency, Ptyxis merge, and dconf upgrades."""
+        mod = load_desktopctl_module()
+
+        # 1. dconf template invariants for dark mode, cyan icons, slim Astra, 1px rim, and Vivid
+        raw = (REPO_ROOT / "dconf" / "gnome-desktop.dconf.in").read_text(encoding="utf-8")
+        sections = dict(mod.parse_dconf_ini(raw))
+
+        iface = dict(sections["desktop/interface"])
+        self.assertEqual(iface.get("color-scheme"), "'prefer-dark'")
+        self.assertEqual(iface.get("icon-theme"), "'Papirus-Dark-Cyan'")
+
+        shell_cfg = dict(sections["shell"])
+        self.assertIn("'vivid-consumer-gnome@rikka.local'", shell_cfg["enabled-extensions"])
+
+        rwcr = dict(sections["shell/extensions/rounded-window-corners-reborn"])
+        self.assertEqual(rwcr.get("border-width"), "1")
+        self.assertEqual(rwcr.get("skip-libadwaita-app"), "false")
+        self.assertIn("'vivid-consumer-gnome'", rwcr.get("blacklist", ""))
+
+        astra = dict(sections["shell/extensions/astra-monitor"])
+        prof_json = ast.literal_eval(astra["profiles"])
+        prof = json.loads(prof_json)["default"]
+        self.assertIs(prof["processor-header-show"], True)
+        self.assertIs(prof["memory-header-show"], True)
+        self.assertIs(prof["storage-header-show"], False)
+        self.assertIs(prof["network-header-show"], False)
+        self.assertEqual(prof["processor-header-graph-color1"], "rgba(56,189,248,0.95)")
+        self.assertEqual(prof["memory-header-graph-color1"], "rgba(129,140,248,0.85)")
+
+        # 2. Papirus-Dark-Cyan child icon theme generator in sandbox (including transitive aliases)
+        with tempfile.TemporaryDirectory(prefix="desktopctl-papirus-cyan-") as td:
+            sandbox = Path(td).resolve()
+            places48 = sandbox / ".local" / "share" / "icons" / "Papirus" / "48x48" / "places"
+            places48.mkdir(parents=True, exist_ok=True)
+            (places48 / "folder-cyan.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "folder-cyan-downloads.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "folder-cyan-image-people.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "user-cyan-home.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "folder-red.svg").write_text("<svg/>", encoding="utf-8")
+            # Transitive alias chains matching real Papirus places/
+            (places48 / "folder-blue.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "folder-blue-image-people.svg").write_text("<svg/>", encoding="utf-8")
+            (places48 / "folder.svg").symlink_to("folder-blue.svg")
+            (places48 / "gtk-directory.svg").symlink_to("folder.svg")
+            (places48 / "folder-image-people.svg").symlink_to("folder-blue-image-people.svg")
+            (places48 / "folder-publicshare.svg").symlink_to("folder-image-people.svg")
+            (places48 / "folder-root.svg").symlink_to("folder-red.svg")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                changed = mod._sync_papirus_cyan_child_theme(
+                    sandbox, is_sandbox=True, dry_run=False
+                )
+            self.assertGreater(changed, 0)
+            child = sandbox / ".local" / "share" / "icons" / "Papirus-Dark-Cyan"
+            self.assertTrue((child / "index.theme").is_file())
+            self.assertIn("Inherits=Papirus-Dark", (child / "index.theme").read_text(encoding="utf-8"))
+            self.assertEqual(
+                os.readlink(child / "48x48" / "places" / "folder.svg"),
+                "../../../Papirus/48x48/places/folder-cyan.svg",
+            )
+            self.assertEqual(
+                os.readlink(child / "48x48" / "places" / "user-home.svg"),
+                "../../../Papirus/48x48/places/user-cyan-home.svg",
+            )
+            self.assertEqual(
+                os.readlink(child / "48x48" / "places" / "folder-publicshare.svg"),
+                "../../../Papirus/48x48/places/folder-cyan-image-people.svg",
+            )
+            self.assertEqual(
+                os.readlink(child / "48x48" / "places" / "gtk-directory.svg"),
+                "../../../Papirus/48x48/places/folder-cyan.svg",
+            )
+            # Non-default color alias (folder-root -> folder-red) must NOT be overridden to cyan
+            self.assertFalse((child / "48x48" / "places" / "folder-root.svg").exists())
+
+            # Second sync must be idempotent (0 changes)
+            with contextlib.redirect_stdout(io.StringIO()):
+                changed2 = mod._sync_papirus_cyan_child_theme(
+                    sandbox, is_sandbox=True, dry_run=False
+                )
+            self.assertEqual(changed2, 0)
+
+            # 3. bashrc terminal hook preserves user lines, 0600 mode, and symlink target
+            real_bashrc = sandbox / "dotfiles-bashrc"
+            real_bashrc.write_text("# user custom line\nexport FOO=1\n", encoding="utf-8")
+            os.chmod(real_bashrc, 0o600)
+            bashrc_link = sandbox / ".bashrc"
+            bashrc_link.symlink_to(real_bashrc)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(mod._ensure_bashrc_terminal_hook(sandbox, dry_run=False))
+                self.assertFalse(mod._ensure_bashrc_terminal_hook(sandbox, dry_run=False))
+            self.assertTrue(bashrc_link.is_symlink(), ".bashrc symlink must be preserved")
+            self.assertEqual(os.stat(real_bashrc).st_mode & 0o777, 0o600)
+            bc_text = real_bashrc.read_text(encoding="utf-8")
+            self.assertIn("export FOO=1", bc_text)
+            self.assertEqual(bc_text.count(mod.BASHRC_TERMINAL_BEGIN), 1)
+
+        # 4. Ptyxis profile merge preserves existing profile UUIDs and fails closed on dconf read error
+        calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run(cmd, *, input_text=None, use_dbus=False, check=False, timeout=60):
+            calls.append((list(cmd), input_text))
+            if cmd[:2] == ["dconf", "read"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="['existing-uuid-1234']\n", stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/dconf"),
+            mock.patch.object(mod, "run_cmd", side_effect=fake_run),
+        ):
+            mod._apply_ptyxis_liquid_profile(dry_run=False)
+
+        load_calls = [inp for cmd, inp in calls if cmd[:2] == ["dconf", "load"]]
+        self.assertEqual(len(load_calls), 1)
+        assert load_calls[0] is not None
+        self.assertIn("'existing-uuid-1234'", load_calls[0])
+        self.assertIn(f"'{mod.PTYXIS_LIQUID_UUID}'", load_calls[0])
+        self.assertIn("opacity=0.92", load_calls[0])
+        self.assertIn("palette='LiquidCrystal'", load_calls[0])
+
+        # Fail-closed when dconf read fails: must NOT call dconf load
+        fail_calls: list[list[str]] = []
+
+        def fake_fail_read(cmd, *, input_text=None, use_dbus=False, check=False, timeout=60):
+            fail_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="dbus unavailable")
+
+        err_buf = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err_buf),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/dconf"),
+            mock.patch.object(mod, "run_cmd", side_effect=fake_fail_read),
+        ):
+            mod._apply_ptyxis_liquid_profile(dry_run=False)
+        self.assertFalse(any(c[:2] == ["dconf", "load"] for c in fail_calls))
+        self.assertIn("skipping Ptyxis profile merge", err_buf.getvalue())
+
+    def test_tray_double_click_extension_contract_and_gjs_matcher(self) -> None:
+        """Verify tray-double-click@ubuntu-gnome-desktop contracts, dconf registration, and GJS matcher logic."""
+        mod = load_desktopctl_module()
+        raw = (REPO_ROOT / "dconf" / "gnome-desktop.dconf.in").read_text(encoding="utf-8")
+        sections = dict(mod.parse_dconf_ini(raw))
+        shell_cfg = dict(sections["shell"])
+        self.assertIn(
+            "'tray-double-click@ubuntu-gnome-desktop'",
+            shell_cfg["enabled-extensions"],
+        )
+
+        ext_dir = REPO_ROOT / "extensions" / "local" / "tray-double-click@ubuntu-gnome-desktop"
+        meta_path = ext_dir / "metadata.json"
+        ext_path = ext_dir / "extension.js"
+        matcher_path = ext_dir / "matcher.js"
+        for p in (meta_path, ext_path, matcher_path):
+            self.assertTrue(p.is_file(), f"Missing {p}")
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta.get("uuid"), "tray-double-click@ubuntu-gnome-desktop")
+        self.assertIn("50", meta.get("shell-version", []))
+
+        ext_js = ext_path.read_text(encoding="utf-8")
+        self.assertRegex(
+            ext_js,
+            r"\bexport\s+default\s+class\b[^{]*\bextends\s+Extension\b",
+            "tray-double-click extension.js must export a default Extension subclass",
+        )
+        for token in (
+            "Main.activateWindow",
+            "captured-event",
+            "instanceof St.Bin",
+            "tray-icon",
+            "ProvideXdgActivationToken",
+            "get_startup_notify_id(null, [])",
+            "com.canonical.dbusmenu",
+            "GetLayout",
+            "[0, 2, []]",
+            "toggle-type",
+            "window-created",
+            "global.window_manager",
+            "notify::mapped",
+            "Main.actionMode",
+            "win.get_workspace",
+            "snapshotIndicator",
+            "disable()",
+        ):
+            self.assertIn(token, ext_js, f"Missing expected token {token!r} in {ext_path}")
+
+        gjs_bin = shutil.which("gjs")
+        if not gjs_bin:
+            self.skipTest("gjs not installed; skipping runtime ESM matcher tests")
+
+        matcher_uri = matcher_path.resolve().as_uri()
+        test_js = f"""
+import {{
+    DoubleClickTracker,
+    collectIndicatorTokens,
+    extractCmdlineTokens,
+    pickBestWindow,
+    pickOpenMenuItem,
+}} from '{matcher_uri}';
+
+function assert(cond, msg) {{
+    if (!cond)
+        throw new Error('ASSERTION FAILED: ' + msg);
+}}
+
+// 1. DoubleClickTracker state machine
+const dc = new DoubleClickTracker();
+assert(dc.recordPress(1000, 100, 20, 400, 5) === 1, '1st click');
+assert(dc.recordPress(1200, 106, 24, 400, 5) === 2, '2nd click within min 8px jitter');
+assert(dc.recordPress(1300, 106, 24, 400, 5) === 1, '3rd click starts new cycle');
+assert(dc.recordPress(1900, 106, 24, 400, 5) === 1, 'slow click resets');
+assert(dc.recordPress(2050, 140, 24, 400, 5) === 1, 'far click resets');
+assert(dc.recordPress(1900, 140, 24, 400, 5) === 1, 'backwards timestamp resets');
+dc.reset();
+assert(dc.recordPress(3000, 10, 10, 400, 5) === 1, 'post-reset 1st click');
+
+// 2. Cmdline tokenization (Chromium/Electron space-joined & NUL-separated)
+const cgTokens = extractCmdlineTokens('/usr/lib/chatgpt/ChatGPT --ozone-platform=wayland --enable-wayland-ime\\0');
+assert(cgTokens.has('chatgpt'), 'ChatGPT space-joined cmdline');
+assert(!cgTokens.has('wayland'), 'flags excluded');
+
+const biliTokens = extractCmdlineTokens('/opt/apps/io.github.msojocs.bilibili/files/bin/electron/electron --no-sandbox /opt/apps/io.github.msojocs.bilibili/files/bin/app/app.asar\\0');
+assert(biliTokens.has('bilibili'), 'Bilibili reverse-DNS token');
+assert(!biliTokens.has('electron'), 'generic electron excluded');
+assert(!biliTokens.has('app'), 'generic app excluded');
+
+const genericOnly = collectIndicatorTokens({{indicatorId: 'chrome_status_icon_1', rawCmdline: '/usr/bin/python3\\0'}});
+assert(genericOnly.size === 0, 'generic tokens must not produce false matches');
+
+// 3. Tiered window matching (PID > AppId > non-generic token; excludes skip_taskbar & WeChatAppEx)
+const windows = [
+    {{window: 'skip', pid: 11339, wmClass: 'wechat', appId: 'wechat.desktop', windowTypeIsNormal: true, isOverrideRedirect: false, isSkipTaskbar: true, minimized: false, userTime: 999}},
+    {{window: 'wx-mini', pid: 11423, wmClass: 'WeChatAppEx', appId: 'com.tencent.wechatappex.desktop', windowTypeIsNormal: true, isOverrideRedirect: false, isSkipTaskbar: false, minimized: false, userTime: 500}},
+    {{window: 'wx-main', pid: 11339, wmClass: 'wechat', appId: 'wechat.desktop', windowTypeIsNormal: true, isOverrideRedirect: false, isSkipTaskbar: false, minimized: true, userTime: 200}},
+    {{window: 'cg-main', pid: 22718, wmClass: 'chatgpt', appId: 'chatgpt.desktop', windowTypeIsNormal: true, isOverrideRedirect: false, isSkipTaskbar: false, minimized: false, userTime: 300}},
+    {{window: 'chrome', pid: 99999, wmClass: 'google-chrome', appId: 'google-chrome.desktop', windowTypeIsNormal: true, isOverrideRedirect: false, isSkipTaskbar: false, minimized: false, userTime: 900}},
+];
+assert(pickBestWindow(windows, {{indicatorPid: 11339, indicatorId: 'wechat'}}).window === 'wx-main', 'WeChat PID match skips skip_taskbar');
+assert(pickBestWindow(windows, {{indicatorPid: 0, indicatorId: 'wechat'}}).window === 'wx-main', 'WeChat token match does not pick WeChatAppEx');
+assert(pickBestWindow([windows[1]], {{indicatorPid: 0, indicatorId: 'wechat'}}) === null, 'WeChat must not match WeChatAppEx alone');
+assert(pickBestWindow(windows, {{indicatorPid: 0, indicatorId: 'chrome_status_icon_1', rawCmdline: '/usr/lib/chatgpt/ChatGPT --ozone-platform=wayland\\0'}}).window === 'cg-main', 'ChatGPT matches chatgpt not google-chrome');
+
+// 4. DBusMenu open-item scoring across ChatGPT, Bilibili, WeChat, Clash Verge, update-notifier
+const chatgptMenu = [
+    {{id: 11, label: 'Recent', enabled: false, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 12, label: '如何打开系统托盘窗口并显示菜单', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 13, label: 'Dashboard', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 14, label: '首页', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 16, label: 'New Chat', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 18, label: 'Open ChatGPT', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 20, label: 'Quit', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(chatgptMenu, {{indicatorId: 'chrome_status_icon_1', rawCmdline: '/usr/lib/chatgpt/ChatGPT --ozone-platform=wayland\\0'}}).id === 18, 'ChatGPT picks Open ChatGPT over chat titles even named Dashboard/首页');
+
+const biliMenu = [
+    {{id: 1, label: '首页', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 2, label: '设置', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 3, label: '意见反馈', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 4, label: '官网', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 5, label: '退出应用', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(biliMenu, {{indicatorId: 'bilibili_status_icon_1'}}).id === 1, 'Bilibili picks 首页');
+
+const wechatMenu = [
+    {{id: 2, label: '_显示', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 1, label: '退出微信', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(wechatMenu, {{indicatorId: 'wechat'}}).id === 2, 'WeChat strips mnemonic and picks 显示');
+
+const clashMenu = [
+    {{id: 135, label: '仪表板', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 137, label: '出站模式 (规则)', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: true}},
+    {{id: 145, label: '系统代理', enabled: true, visible: true, type: 'standard', toggleType: 'checkmark', isSubmenu: false}},
+    {{id: 148, label: '轻量模式', enabled: true, visible: true, type: 'standard', toggleType: 'checkmark', isSubmenu: false}},
+    {{id: 149, label: '打开目录', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 162, label: '退出', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(clashMenu, {{indicatorId: 'clash-verge-rev-tray'}}).id === 135, 'Clash Verge picks 仪表板');
+assert(pickOpenMenuItem(clashMenu.slice(1), {{indicatorId: 'clash-verge-rev-tray'}}) === null, 'Clash Verge never picks 打开目录');
+
+const toggleAndStartupMenu = [
+    {{id: 1, label: 'Show', enabled: true, visible: true, type: 'standard', toggleType: 'checkmark', isSubmenu: false}},
+    {{id: 2, label: 'Open Window', enabled: true, visible: true, type: 'standard', toggleType: 'radio', isSubmenu: false}},
+    {{id: 3, label: 'Open at Login', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 4, label: 'Launch at Startup', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 5, label: 'Show Tray Icon', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 6, label: '显示悬浮窗', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 7, label: '显示歌词', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 8, label: '显示托盘图标', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(toggleAndStartupMenu, {{indicatorId: 'music-app'}}) === null, 'toggles, startup, tray, and overlay items must never be auto-triggered');
+
+const updateNotifierMenu = [
+    {{id: 2, label: 'Install Now', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 3, label: 'Show Updates', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+    {{id: 5, label: 'Show notifications', enabled: true, visible: true, type: 'standard', toggleType: '', isSubmenu: false}},
+];
+assert(pickOpenMenuItem(updateNotifierMenu, {{indicatorId: 'software-update-available'}}) === null, 'update-notifier must not auto-trigger');
+
+print('GJS_MATCHER_TESTS_OK');
+"""
+        with tempfile.TemporaryDirectory(prefix="gjs-tray-test-") as td:
+            script_path = Path(td) / "test_matcher.mjs"
+            script_path.write_text(test_js, encoding="utf-8")
+            proc = subprocess.run(
+                [gjs_bin, "-m", str(script_path)],
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"GJS test failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("GJS_MATCHER_TESTS_OK", proc.stdout)
 
 
 if __name__ == "__main__":

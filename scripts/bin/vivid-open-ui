@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Ensure vivid-producer.service is running, then open Vivid's local web control panel.
+set -euo pipefail
+
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+URL="http://127.0.0.1:8765/"
+
+if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl --user is-active --quiet vivid-producer.service; then
+        systemctl --user start vivid-producer.service >/dev/null 2>&1 || true
+    fi
+fi
+
+# Wait up to 5 seconds for local HTTP server to become ready (bypassing any HTTP proxy)
+ready=0
+for _ in $(seq 1 25); do
+    if python3 -c 'import sys, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=0.5).close()' "$URL" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 0.2
+done
+
+if [ "$ready" -ne 1 ]; then
+    msg="Vivid WebUI ($URL) did not become ready. Check 'systemctl --user status vivid-producer.service'."
+    echo "vivid-open-ui: $msg" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "Vivid Wallpaper" "$msg" || true
+    fi
+    exit 1
+fi
+
+exec xdg-open "$URL"
