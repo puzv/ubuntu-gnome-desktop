@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -48,6 +49,20 @@ ALLOWED_EXTENSION_DCONF_PREFIXES: tuple[str, ...] = (
     "rounded-window-corners-reborn",
     "smart-screenshot",
     "user-theme",
+)
+
+PTYXIS_LIQUID_UUID = "4c69717569644372797374616c303031"
+PAPIRUS_CYAN_THEME = "Papirus-Dark-Cyan"
+BASHRC_TERMINAL_BEGIN = "# >>> ubuntu-gnome-desktop-terminal >>>"
+BASHRC_TERMINAL_END = "# <<< ubuntu-gnome-desktop-terminal <<<"
+DEFAULT_VIVID_APPIMAGE_URL = (
+    "https://github.com/ayasa520/Vivid/releases/download/v1.2.2/Vivid-1.2.2-x86_64.AppImage"
+)
+DEFAULT_VIVID_GNOME_URL = (
+    "https://github.com/ayasa520/Vivid/releases/download/v1.2.2/vivid-consumer-gnome-1.2.2-x86_64.zip"
+)
+DEFAULT_NERD_SYMBOLS_URL = (
+    "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/NerdFontsSymbolsOnly.tar.xz"
 )
 
 FORBIDDEN_FILENAMES: frozenset[str] = frozenset(
@@ -110,8 +125,32 @@ TRACKED_FILES: tuple[FileMapping, ...] = (
         ".config/burn-my-windows/profiles/smart-shot-no-effect.conf",
     ),
     FileMapping(
+        "configs/burn-my-windows/profiles/vivid-no-effect.conf",
+        ".config/burn-my-windows/profiles/vivid-no-effect.conf",
+    ),
+    FileMapping(
+        "configs/ptyxis/LiquidCrystal.palette",
+        ".local/share/org.gnome.Ptyxis/palettes/LiquidCrystal.palette",
+    ),
+    FileMapping(
+        "configs/starship/starship.toml",
+        ".config/starship.toml",
+    ),
+    FileMapping(
+        "configs/fastfetch/config.jsonc",
+        ".config/fastfetch/config.jsonc",
+    ),
+    FileMapping(
+        "configs/bash/liquid-terminal.sh",
+        ".config/bash/liquid-terminal.sh",
+    ),
+    FileMapping(
         "configs/systemd/user/smart-shot.service",
         ".config/systemd/user/smart-shot.service",
+    ),
+    FileMapping(
+        "configs/systemd/user/vivid-producer.service",
+        ".config/systemd/user/vivid-producer.service",
     ),
     FileMapping("configs/fcitx5/config", ".config/fcitx5/config"),
     FileMapping("configs/fcitx5/profile", ".config/fcitx5/profile"),
@@ -146,8 +185,25 @@ TRACKED_FILES: tuple[FileMapping, ...] = (
         mode="template",
     ),
     FileMapping(
+        "configs/applications/vivid-wallpaper.desktop.in",
+        ".local/share/applications/vivid-wallpaper.desktop",
+        mode="template",
+    ),
+    FileMapping(
         "scripts/bin/wechat-smart-launch",
         ".local/bin/wechat-smart-launch",
+        mode="executable",
+        capture=True,
+    ),
+    FileMapping(
+        "scripts/bin/vivid-producer",
+        ".local/bin/vivid-producer",
+        mode="executable",
+        capture=True,
+    ),
+    FileMapping(
+        "scripts/bin/vivid-open-ui",
+        ".local/bin/vivid-open-ui",
         mode="executable",
         capture=True,
     ),
@@ -207,6 +263,14 @@ LOCAL_EXTENSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "metadata.json",
             "extension.js",
+        ),
+    ),
+    (
+        "tray-double-click@ubuntu-gnome-desktop",
+        (
+            "metadata.json",
+            "extension.js",
+            "matcher.js",
         ),
     ),
 )
@@ -754,6 +818,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     papirus_ok = (icons_dir / "Papirus-Dark").is_dir() or Path("/usr/share/icons/Papirus-Dark").is_dir()
     print(f"  {_status_tag(papirus_ok)} Papirus-Dark")
 
+    papirus_cyan_ok = (icons_dir / PAPIRUS_CYAN_THEME / "index.theme").is_file()
+    print(f"  {_status_tag(papirus_cyan_ok)} {PAPIRUS_CYAN_THEME}")
+
     anya_installed = (icons_dir / "AnyaCursor" / "index.theme").is_file()
     anya_linked = (home / ".icons" / "AnyaCursor").exists()
     print(f"  {_status_tag(anya_installed and anya_linked)} AnyaCursor (installed={anya_installed}, ~/.icons link={anya_linked})")
@@ -825,6 +892,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(
         f"  {_status_tag(smart_shot_bin_ok and smart_shot_unit_ok and smart_shot_active, warn=smart_shot_bin_ok and smart_shot_unit_ok)} "
         f"smart-shot (bin_exec={smart_shot_bin_ok}, unit={smart_shot_unit_ok}, active={smart_shot_active})"
+    )
+
+    vivid_apprun_ok = (home / ".local/opt/vivid/AppRun").is_file()
+    vivid_unit_ok = (home / ".config/systemd/user/vivid-producer.service").is_file()
+    vivid_active = False
+    if shutil.which("systemctl"):
+        res_vv = run_cmd(["systemctl", "--user", "is-active", "vivid-producer.service"], use_dbus=True)
+        vivid_active = res_vv.returncode == 0 and res_vv.stdout.strip() == "active"
+    print(
+        f"  {_status_tag(vivid_apprun_ok and vivid_unit_ok and vivid_active, warn=vivid_unit_ok)} "
+        f"vivid-producer (extracted={vivid_apprun_ok}, unit={vivid_unit_ok}, active={vivid_active})"
     )
 
     shift_ok, shift_detail = _check_fcitx5_shift_trigger(home / ".config/fcitx5/config")
@@ -1056,7 +1134,7 @@ def _ensure_symlink(link_path: Path, target_path: Path, *, dry_run: bool) -> str
     return "created"
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
     """Atomically write UTF-8 text via sibling temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -1073,7 +1151,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -1166,6 +1244,250 @@ def _backup_live_dconf(
     _atomic_write_text(backup_file, dump_out)
     print(f"[backup] Saved live /org/gnome/ snapshot to {backup_file}")
     return backup_file
+
+
+def _sync_papirus_cyan_child_theme(
+    target_home: Path, *, is_sandbox: bool, dry_run: bool
+) -> int:
+    """Generate an upgrade-proof Papirus-Dark-Cyan child icon theme inheriting Papirus-Dark."""
+    user_papirus = target_home / ".local" / "share" / "icons" / "Papirus"
+    sys_papirus = Path("/usr/share/icons/Papirus")
+    if user_papirus.is_dir():
+        papirus_base = user_papirus
+        use_relative = True
+    elif not is_sandbox and sys_papirus.is_dir():
+        papirus_base = sys_papirus
+        use_relative = False
+    else:
+        print(
+            f"[icons] Skipping {PAPIRUS_CYAN_THEME} generation "
+            "(upstream Papirus base icon theme not found)."
+        )
+        return 0
+
+    sizes = ("16x16", "22x22", "24x24", "32x32", "48x48", "64x64")
+    available_sizes = [sz for sz in sizes if (papirus_base / sz / "places").is_dir()]
+    if not available_sizes:
+        return 0
+
+    dst_theme = target_home / ".local" / "share" / "icons" / PAPIRUS_CYAN_THEME
+    dir_entries = [f"{sz}/places" for sz in available_sizes] + [
+        f"{sz}@2x/places" for sz in available_sizes
+    ]
+    index_lines = [
+        "[Icon Theme]",
+        f"Name={PAPIRUS_CYAN_THEME}",
+        "Comment=Papirus-Dark with ice-cyan folder icons (managed by desktopctl)",
+        "Inherits=Papirus-Dark",
+        "Example=folder",
+        "FollowsColorScheme=true",
+        "",
+        f"Directories={','.join(dir_entries)}",
+        "",
+    ]
+    for sz in available_sizes:
+        px = sz.split("x", 1)[0]
+        index_lines.extend(
+            [
+                f"[{sz}/places]",
+                "Context=Places",
+                f"Size={px}",
+                "Type=Fixed",
+                "",
+                f"[{sz}@2x/places]",
+                "Context=Places",
+                f"Size={px}",
+                "Scale=2",
+                "Type=Fixed",
+                "",
+            ]
+        )
+    index_bytes = ("\n".join(index_lines)).encode("utf-8")
+
+    changes = 0
+    if _write_if_changed(dst_theme / "index.theme", index_bytes, dry_run=dry_run):
+        changes += 1
+
+    for sz in available_sizes:
+        src_places = papirus_base / sz / "places"
+        dst_places = dst_theme / sz / "places"
+        desired: dict[str, str] = {}
+        blue_to_cyan: dict[str, str] = {}
+
+        entries = sorted(src_places.iterdir())
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(".svg"):
+                continue
+            target_str = (
+                f"../../../Papirus/{sz}/places/{name}"
+                if use_relative
+                else str(src_places / name)
+            )
+            if name == "folder-cyan.svg":
+                desired["folder.svg"] = target_str
+                desired["inode-directory.svg"] = target_str
+                blue_to_cyan["folder-blue.svg"] = target_str
+            elif name.startswith("folder-cyan-"):
+                suffix = name[len("folder-cyan-") :]
+                desired[f"folder-{suffix}"] = target_str
+                blue_to_cyan[f"folder-blue-{suffix}"] = target_str
+            elif name.startswith("user-cyan-"):
+                suffix = name[len("user-cyan-") :]
+                desired[f"user-{suffix}"] = target_str
+                desired.setdefault(f"folder-{suffix}", target_str)
+                blue_to_cyan[f"user-blue-{suffix}"] = target_str
+
+        # Resolve transitive relative alias symlinks (e.g. folder-publicshare.svg ->
+        # folder-image-people.svg -> folder-blue-image-people.svg, gtk-directory.svg -> folder.svg)
+        # while ignoring explicit non-default color aliases (e.g. folder-root.svg -> folder-red.svg).
+        for entry in entries:
+            name = entry.name
+            if (
+                not name.endswith(".svg")
+                or not entry.is_symlink()
+                or name in desired
+                or name == "folder-blue.svg"
+                or name.startswith(("folder-blue-", "user-blue-"))
+            ):
+                continue
+            cur = name
+            seen: set[str] = set()
+            resolved_target: str | None = None
+            for _ in range(8):
+                if cur in seen:
+                    break
+                seen.add(cur)
+                if cur in desired:
+                    resolved_target = desired[cur]
+                    break
+                if cur in blue_to_cyan:
+                    resolved_target = blue_to_cyan[cur]
+                    break
+                cur_path = src_places / cur
+                if not cur_path.is_symlink():
+                    break
+                raw_link = os.readlink(cur_path)
+                if "/" in raw_link or "\\" in raw_link:
+                    break
+                cur = raw_link
+            if resolved_target is not None:
+                desired.setdefault(name, resolved_target)
+
+        if not dry_run:
+            dst_places.mkdir(parents=True, exist_ok=True)
+            for existing in list(dst_places.iterdir()):
+                if existing.name not in desired and (existing.is_symlink() or existing.is_file()):
+                    existing.unlink()
+                    changes += 1
+
+        for link_name, link_target in sorted(desired.items()):
+            link_path = dst_places / link_name
+            status = _ensure_symlink(link_path, Path(link_target), dry_run=dry_run)
+            if status in ("created", "updated"):
+                changes += 1
+
+        scale_status = _ensure_symlink(dst_theme / f"{sz}@2x", Path(sz), dry_run=dry_run)
+        if scale_status in ("created", "updated"):
+            changes += 1
+
+    if not dry_run and not is_sandbox and shutil.which("gtk-update-icon-cache"):
+        run_cmd(["gtk-update-icon-cache", "-f", "-t", str(dst_theme)])
+
+    verb = "Would sync" if dry_run else "Synced"
+    print(f"[icons] {verb} {PAPIRUS_CYAN_THEME} child theme ({changes} change(s)).")
+    return changes
+
+
+def _ensure_bashrc_terminal_hook(target_home: Path, *, dry_run: bool) -> bool:
+    """Idempotently hook ~/.config/bash/liquid-terminal.sh into ~/.bashrc."""
+    bashrc = target_home / ".bashrc"
+    target = bashrc.resolve() if bashrc.is_symlink() else bashrc
+    hook_block = "\n".join(
+        [
+            BASHRC_TERMINAL_BEGIN,
+            'if [ -f "$HOME/.config/bash/liquid-terminal.sh" ]; then',
+            '    . "$HOME/.config/bash/liquid-terminal.sh"',
+            "fi",
+            BASHRC_TERMINAL_END,
+        ]
+    )
+    existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+    pattern = re.compile(
+        re.escape(BASHRC_TERMINAL_BEGIN) + r".*?" + re.escape(BASHRC_TERMINAL_END),
+        flags=re.S,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(hook_block, existing, count=1)
+    else:
+        if not existing or existing.endswith("\n\n"):
+            sep = ""
+        elif existing.endswith("\n"):
+            sep = "\n"
+        else:
+            sep = "\n\n"
+        updated = f"{existing}{sep}{hook_block}\n"
+
+    if updated == existing:
+        return False
+    if dry_run:
+        print(f"[dry-run] Would update terminal hook in {target}")
+        return True
+    file_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
+    _atomic_write_text(target, updated, mode=file_mode)
+    print(f"[terminal] Updated interactive terminal hook in {target}")
+    return True
+
+
+def _apply_ptyxis_liquid_profile(*, dry_run: bool) -> None:
+    """Merge the repo-owned Liquid Crystal profile into /org/gnome/Ptyxis/ without clobbering user profiles."""
+    if not shutil.which("dconf"):
+        return
+    if dry_run:
+        print(f"[dry-run] Would merge Ptyxis Liquid Crystal profile ({PTYXIS_LIQUID_UUID}).")
+        return
+
+    res_read = run_cmd(["dconf", "read", "/org/gnome/Ptyxis/profile-uuids"], use_dbus=True)
+    if res_read.returncode != 0:
+        print(
+            f"[warn] Could not read /org/gnome/Ptyxis/profile-uuids "
+            f"(rc={res_read.returncode}): {res_read.stderr.strip()}; skipping Ptyxis profile merge.",
+            file=sys.stderr,
+        )
+        return
+    existing_uuids = re.findall(r"'([^']+)'", res_read.stdout)
+    merged: list[str] = []
+    for u in existing_uuids:
+        if u not in merged:
+            merged.append(u)
+    if PTYXIS_LIQUID_UUID not in merged:
+        merged.append(PTYXIS_LIQUID_UUID)
+    uuids_gv = "[" + ", ".join(f"'{u}'" for u in merged) + "]"
+
+    payload = (
+        "[/]\n"
+        f"default-profile-uuid='{PTYXIS_LIQUID_UUID}'\n"
+        "interface-style='dark'\n"
+        f"profile-uuids={uuids_gv}\n"
+        "\n"
+        f"[Profiles/{PTYXIS_LIQUID_UUID}]\n"
+        "bold-is-bright=true\n"
+        "label='Liquid Crystal'\n"
+        "opacity=0.92\n"
+        "palette='LiquidCrystal'\n"
+    )
+    res_load = run_cmd(
+        ["dconf", "load", "/org/gnome/Ptyxis/"],
+        input_text=payload,
+        use_dbus=True,
+    )
+    if res_load.returncode == 0:
+        print(f"[ptyxis] Merged and activated Liquid Crystal profile ({PTYXIS_LIQUID_UUID}).")
+    else:
+        print(
+            f"[warn] Could not apply Ptyxis profile: {res_load.stderr.strip()}",
+            file=sys.stderr,
+        )
 
 
 def apply_desktop(
@@ -1264,6 +1586,12 @@ def apply_desktop(
             _ensure_symlink(
                 target_home / ".themes" / gtk_theme_name, gtk_theme_dst, dry_run=dry_run
             )
+
+    # 3b. Generate upgrade-proof Papirus-Dark-Cyan child icon theme
+    _sync_papirus_cyan_child_theme(target_home, is_sandbox=is_sandbox, dry_run=dry_run)
+
+    # 3c. Idempotent interactive terminal hook in ~/.bashrc
+    _ensure_bashrc_terminal_hook(target_home, dry_run=dry_run)
 
     # 4. Deploy Tracked Files (configs, custom-overrides.css, rendered templates, scripts/bin)
     files_changed = 0
@@ -1465,6 +1793,7 @@ def apply_desktop(
                     print(f"[error] dconf load failed: {res.stderr.strip()}", file=sys.stderr)
                     return 1
                 print("[dconf] Loaded /org/gnome/ settings.")
+        _apply_ptyxis_liquid_profile(dry_run=dry_run)
 
     # 10. Live Reloads (systemd/D-Bus env + Fcitx5 + user-theme CSS hot-reload)
     if should_reload:
@@ -1566,6 +1895,21 @@ def apply_desktop(
                 print(
                     f"[warn] smart-shot.service restart returned {r_ss.returncode}: "
                     f"{r_ss.stderr.strip()}"
+                )
+
+        # Enable and restart Vivid wallpaper producer daemon if extracted AppImage is present
+        vivid_unit_dst = target_home / ".config" / "systemd" / "user" / "vivid-producer.service"
+        vivid_apprun_dst = target_home / ".local" / "opt" / "vivid" / "AppRun"
+        if shutil.which("systemctl") and vivid_unit_dst.is_file() and vivid_apprun_dst.is_file():
+            run_cmd(["systemctl", "--user", "daemon-reload"], use_dbus=True)
+            run_cmd(["systemctl", "--user", "enable", "vivid-producer.service"], use_dbus=True)
+            r_vv = run_cmd(["systemctl", "--user", "restart", "vivid-producer.service"], use_dbus=True)
+            if r_vv.returncode == 0:
+                print("[reload] Enabled and restarted vivid-producer.service.")
+            else:
+                print(
+                    f"[warn] vivid-producer.service restart returned {r_vv.returncode}: "
+                    f"{r_vv.stderr.strip()}"
                 )
 
     if kimpanel_js_changed or local_ext_js_changed:
@@ -1801,10 +2145,17 @@ def _install_extensions(
         if not force and dst_dir.is_dir():
             print(f"  [skip] {uuid} already installed.")
             continue
-        if dry_run:
-            print(f"  [dry-run] Would download & install {uuid} for GNOME Shell {major_ver}")
-            continue
-        dl_url = _resolve_ego_download_url(uuid, full_ver, major_ver)
+        if ext.get("source") == "vivid":
+            vivid_cfg = manifest.get("upstream", {}).get("vivid", {})
+            dl_url = vivid_cfg.get("gnome_consumer_url", DEFAULT_VIVID_GNOME_URL)
+            if dry_run:
+                print(f"  [dry-run] Would download & install {uuid} <- {dl_url}")
+                continue
+        else:
+            if dry_run:
+                print(f"  [dry-run] Would download & install {uuid} for GNOME Shell {major_ver}")
+                continue
+            dl_url = _resolve_ego_download_url(uuid, full_ver, major_ver)
         print(f"  [download] {uuid} <- {dl_url}")
         with tempfile.TemporaryDirectory(prefix="desktopctl-ext-") as td:
             zip_path = Path(td) / f"{uuid}.zip"
@@ -1912,6 +2263,70 @@ def _import_windows_fonts(
         run_cmd(["fc-cache", "-f"])
 
 
+def _install_vivid_producer(
+    home: Path, manifest: dict, *, dry_run: bool, force: bool
+) -> None:
+    dst_dir = home / ".local" / "opt" / "vivid"
+    apprun = dst_dir / "AppRun"
+    if not force and apprun.is_file():
+        print(f"[skip] Vivid producer already installed at {dst_dir}.")
+        return
+    vivid_cfg = manifest.get("upstream", {}).get("vivid", {})
+    url = vivid_cfg.get("appimage_url", DEFAULT_VIVID_APPIMAGE_URL)
+    if dry_run:
+        print(f"[dry-run] Would download and extract Vivid AppImage from {url} -> {dst_dir}")
+        return
+    print(f"[download] Vivid AppImage <- {url}")
+    with tempfile.TemporaryDirectory(prefix="desktopctl-vivid-") as td:
+        td_path = Path(td)
+        appimage = td_path / "Vivid.AppImage"
+        _download_file(url, appimage)
+        appimage.chmod(0o755)
+        subprocess.run([str(appimage), "--appimage-extract"], cwd=str(td_path), check=True)
+        raw_extracted = td_path / "squashfs-root"
+        extracted = raw_extracted.resolve() if raw_extracted.exists() else (td_path / "AppDir").resolve()
+        if not extracted.is_dir() or not (extracted / "AppRun").is_file():
+            raise RuntimeError(f"Extracted Vivid AppImage missing AppRun (checked {extracted})")
+        if dst_dir.is_symlink() or dst_dir.is_file():
+            dst_dir.unlink()
+        elif dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(extracted), str(dst_dir))
+    print(f"[install] Extracted Vivid producer into {dst_dir}.")
+
+
+def _install_nerd_fonts_symbols(
+    home: Path, manifest: dict, *, dry_run: bool, force: bool
+) -> None:
+    dst_dir = home / ".local" / "share" / "fonts" / "nerd-fonts"
+    marker_ttf = dst_dir / "SymbolsNerdFontMono-Regular.ttf"
+    if not force and marker_ttf.is_file():
+        print(f"[skip] Symbols Nerd Font Mono already installed in {dst_dir}.")
+        return
+    url = _resolve_upstream_url(
+        manifest.get("upstream", {}).get("nerd_fonts_symbols"), DEFAULT_NERD_SYMBOLS_URL
+    )
+    if dry_run:
+        print(f"[dry-run] Would download Symbols Nerd Font Mono from {url} -> {dst_dir}")
+        return
+    print(f"[download] NerdFontsSymbolsOnly <- {url}")
+    with tempfile.TemporaryDirectory(prefix="desktopctl-nerdfont-") as td:
+        td_path = Path(td)
+        archive = td_path / "NerdFontsSymbolsOnly.tar.xz"
+        _download_file(url, archive)
+        extract_dir = td_path / "extract"
+        safe_extract_tar(archive, extract_dir)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for font_file in extract_dir.rglob("*.ttf"):
+            shutil.copy2(font_file, dst_dir / font_file.name)
+            copied += 1
+        print(f"[fonts] Installed {copied} Nerd Font symbol file(s) into {dst_dir}.")
+    if shutil.which("fc-cache"):
+        run_cmd(["fc-cache", "-f"])
+
+
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     home = Path.home().resolve()
     manifest = load_manifest()
@@ -1933,11 +2348,13 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     _install_adw_gtk3(home, manifest, dry_run=dry_run, force=args.force)
     _install_papirus(home, manifest, dry_run=dry_run, force=args.force)
 
-    # 3. GNOME Shell Extensions
+    # 3. GNOME Shell Extensions & Vivid Producer
     _install_extensions(home, manifest, dry_run=dry_run, force=args.force)
+    _install_vivid_producer(home, manifest, dry_run=dry_run, force=args.force)
 
-    # 4. Windows Fonts (explicit or auto-detected)
+    # 4. Windows Fonts & Nerd Font Symbols
     _import_windows_fonts(home, manifest, args.import_win_fonts, dry_run=dry_run)
+    _install_nerd_fonts_symbols(home, manifest, dry_run=dry_run, force=args.force)
 
     # 5. Apply all repo themes, overlays, configs, scripts, and dconf
     print("")

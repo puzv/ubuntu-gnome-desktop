@@ -1,0 +1,7 @@
+{
+  "uuid": "tray-double-click@ubuntu-gnome-desktop",
+  "name": "Tray Icon Double-Click Window Opener",
+  "description": "Reliable double-click window activation for Ubuntu AppIndicators / StatusNotifierItem tray icons on GNOME Shell 50 Wayland.",
+  "shell-version": ["50"],
+  "version": 1
+}

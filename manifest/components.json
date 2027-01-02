@@ -19,7 +19,9 @@
     "python3-pil",
     "python3-cairo",
     "gir1.2-gtk-4.0",
-    "gir1.2-adw-1"
+    "gir1.2-adw-1",
+    "starship",
+    "fastfetch"
   ],
   "upstream": {
     "adw_gtk3": {
@@ -45,6 +47,15 @@
         "--filled",
         "--floating-panel"
       ]
+    },
+    "vivid": {
+      "version": "1.2.2",
+      "uuid": "vivid-consumer-gnome@rikka.local",
+      "appimage_url": "https://github.com/ayasa520/Vivid/releases/download/v1.2.2/Vivid-1.2.2-x86_64.AppImage",
+      "gnome_consumer_url": "https://github.com/ayasa520/Vivid/releases/download/v1.2.2/vivid-consumer-gnome-1.2.2-x86_64.zip"
+    },
+    "nerd_fonts_symbols": {
+      "url": "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/NerdFontsSymbolsOnly.tar.xz"
     }
   },
   "extensions": [
@@ -104,6 +115,18 @@
       "name": "Top-Bar Liquid Crystal & Flowing Underline",
       "has_overlay": false,
       "source": "local"
+    },
+    {
+      "uuid": "tray-double-click@ubuntu-gnome-desktop",
+      "name": "Tray Icon Double-Click Window Opener",
+      "has_overlay": false,
+      "source": "local"
+    },
+    {
+      "uuid": "vivid-consumer-gnome@rikka.local",
+      "name": "Vivid Dynamic Wallpaper Consumer",
+      "has_overlay": false,
+      "source": "vivid"
     }
   ],
   "windows_fonts": {

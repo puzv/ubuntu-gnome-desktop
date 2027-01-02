@@ -6,10 +6,13 @@
 
 - **三岛液态水晶胶囊（3-Island Prism Liquid Capsules）+ 统一淡白流光底线（`topbar-liquid-crystal@ubuntu-gnome-desktop`）**：通过本地扩展 `topbar-liquid-crystal@ubuntu-gnome-desktop` 将左/中/右三岛（`#panelLeft` / `#panelCenter` / `#panelRight`）接入 `Blur my Shell` Prism Liquid 液态玻璃渲染管线，并以统一淡白流光底线替代嵌套胶囊；当 `Blur my Shell` 暂停或禁用时，`Marble-Capsule-Glass` 主题自动回落为烟熏微透暗色胶囊（`rgba(14, 18, 28, 0.76)` + `1px` 顶部高光棱边），与下方液态玻璃弹窗和谐衔接。
 - **Prism Liquid 液态棱镜玻璃管线**：快捷设置面板（Quick Settings）、弹出菜单、通知中心与底部悬浮 Dock 搭配 `Blur my Shell` 定制 Prism Liquid 渲染管线（Snell 凸超椭圆边缘折射、光谱色散、`-45°` 对角镜面高光与弹窗逐像素 `adaptive_brightness` 自适应亮度控制）。
-- **1-A 原生窗口架构**：保持 GTK4 / libadwaita 完全原生（严禁写入 `~/.config/gtk-4.0/gtk.css`，避免 GNOME / libadwaita 升级后样式漂移）；GTK3 应用配套 `adw-gtk3-dark` 统一观感。
-- **图标、光标与字体**：`Papirus-Dark` 图标 + `AnyaCursor`（32px）光标 + Windows 经典字体映射（`Microsoft YaHei UI` / `Segoe UI` / `Consolas`）。
+- **1-A 原生窗口架构 + 全局深色模式**：保持 GTK4 / libadwaita 完全原生（严禁写入 `~/.config/gtk-4.0/gtk.css`，避免 GNOME / libadwaita 升级后样式漂移），启用原生 `color-scheme='prefer-dark'`；GTK3 应用配套 `adw-gtk3-dark`，窗口边缘配 `Rounded Window Corners Reborn` 1px 淡冰白玻璃微光描边。
+- **图标、光标与字体**：自动生成的抗升级 `Papirus-Dark-Cyan` 冰青色文件夹子主题（继承 `Papirus-Dark`）+ `AnyaCursor`（32px）光标 + Windows 经典字体映射（`Microsoft YaHei UI` / `Segoe UI` / `Consolas`）+ `Symbols Nerd Font Mono` 终端符号回退。
+- **终端与顶栏精简**：`Ptyxis` 92% 微透黑曜石蓝 `LiquidCrystal` 配色 + `Starship` 冰蓝胶囊提示符 + `Fastfetch` 硬件概览卡片；顶栏右岛 `Astra Monitor` 仅常驻 CPU（冰青）与内存（柔紫）柔光波形（磁盘与网络保留在下拉菜单）。
+- **Vivid 动态壁纸引擎（`vivid-consumer-gnome@rikka.local` + `vivid-producer.service`）**：原生支持 GNOME Shell 50 Wayland 与 `Blur my Shell` 实时折射，直接引用本地/双系统 Steam Wallpaper Engine 壁纸库（场景/视频/网页全支持），配套图形管理入口 `Vivid 动态壁纸管理` 与开机自启服务。
 - **Fcitx5 丝滑输入体验**：左右 `Shift` 键直接切换中英文（写入 `[Hotkey/TriggerKeys]`），配套 `caps-direct` Lua 扩展、自定义深浅双主题（`obsidian-slate` / `porcelain-light`）及 `kimpanel@kde.org` 候选框深色液态玻璃补丁。
 - **微信智能托盘唤醒**：通过 `~/.local/bin/wechat-smart-launch` 直接经 Session D-Bus 触发系统托盘 `Show` 菜单项，秒开已最小化到托盘的微信，告别 15 秒光标转圈。
+- **顶栏托盘双击唤起窗口（`tray-double-click@ubuntu-gnome-desktop`）**：统一增强 `ubuntu-appindicators` 右上角托盘图标的双击体验；已有窗口由合成器原生 `Main.activateWindow` 立即置顶聚焦（不误隐藏），关闭到托盘时自动按 `SNI Activate` → DBusMenu 主动作（「显示 / Open / 仪表板 / 首页」等）兜底唤醒并强制聚焦，同时完整保留单击/右键菜单与中键动作。
 - **Smart Screenshot 智能截图与超清标注套件（`smart-screenshot@ubuntu-gnome-desktop` + `smart-shot`）**：`Alt+A` 全局触发并支持窗口智能吸附，经由常驻 `smart-shot.service` Unix Socket 实现零动画秒开；叠加层在 `1.25×` 分数缩放下采用 GTK4 GSK 物理像素 1:1 零模糊渲染，并支持 `2×` 超清矢量标注与隐私马赛克导出。
 
 ## 目录结构
@@ -27,7 +30,7 @@
 │   ├── Marble-Capsule-Glass-light/ # GNOME Shell 浅色胶囊 + 液态玻璃主题
 │   └── custom-overrides.css        # 主题自定义覆写样式参考
 ├── extensions/
-│   ├── local/                      # 本地 GNOME Shell 扩展（topbar-liquid-crystal / smart-screenshot）
+│   ├── local/                      # 本地 GNOME Shell 扩展（topbar-liquid-crystal / smart-screenshot / tray-double-click）
 │   └── overlays/kimpanel@kde.org/  # Kimpanel 候选框 panel.js + stylesheet.css 补丁
 ├── configs/
 │   ├── applications/               # chatgpt.desktop（原生 Wayland）与 wechat.desktop.in（__HOME__ 模板）

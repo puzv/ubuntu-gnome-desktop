@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vivid Wallpaper
+Name[zh_CN]=Vivid 动态壁纸管理
+Comment=Manage, favorite, and switch Wallpaper Engine dynamic wallpapers
+Comment[zh_CN]=管理、收藏与切换 Wallpaper Engine 动态壁纸
+Exec=__HOME__/.local/bin/vivid-open-ui
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=false
