@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 from PIL import Image
@@ -29,6 +30,7 @@ from smart_shot.ipc import (  # noqa: E402
     parse_ipc_payload,
 )
 from smart_shot.model import (  # noqa: E402
+    PALETTE,
     AnnotationDocument,
     ArrowOp,
     BrushOp,
@@ -519,7 +521,7 @@ class SmartShotModelTest(unittest.TestCase):
                 disp = Gdk.Display.get_default()
                 assert disp is not None
                 prov = Gtk.CssProvider()
-                prov.load_from_data(OVERLAY_CSS.encode("utf-8"))
+                prov.load_from_string(OVERLAY_CSS)
                 Gtk.StyleContext.add_provider_for_display(
                     disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
                 )
@@ -538,23 +540,29 @@ class SmartShotModelTest(unittest.TestCase):
                     # 1. Root Gtk.Window CSS background must NOT be opaque (inhibits Mutter Direct
                     # Scanout), verified via Gtk.Snapshot.render_background with an unstyled
                     # Adwaita Gtk.Window (`temp_win`) as a positive-opacity negative control.
-                    ctrl_snap = Gtk.Snapshot.new()
-                    Gtk.Snapshot.render_background(
-                        ctrl_snap, temp_win.get_style_context(), 0.0, 0.0, lw, lh
-                    )
-                    ctrl_node = ctrl_snap.to_node()
-                    result["control_bg_opaque"] = (
-                        bool(ctrl_node.get_opaque_rect()[0]) if ctrl_node is not None else False
-                    )
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=r".*(get_style_context|render_background).*",
+                            category=DeprecationWarning,
+                        )
+                        ctrl_snap = Gtk.Snapshot.new()
+                        Gtk.Snapshot.render_background(
+                            ctrl_snap, temp_win.get_style_context(), 0.0, 0.0, lw, lh
+                        )
+                        ctrl_node = ctrl_snap.to_node()
+                        result["control_bg_opaque"] = (
+                            bool(ctrl_node.get_opaque_rect()[0]) if ctrl_node is not None else False
+                        )
 
-                    bg_snap = Gtk.Snapshot.new()
-                    Gtk.Snapshot.render_background(
-                        bg_snap, win.get_style_context(), 0.0, 0.0, lw, lh
-                    )
-                    bg_node = bg_snap.to_node()
-                    result["bg_opaque"] = (
-                        bool(bg_node.get_opaque_rect()[0]) if bg_node is not None else False
-                    )
+                        bg_snap = Gtk.Snapshot.new()
+                        Gtk.Snapshot.render_background(
+                            bg_snap, win.get_style_context(), 0.0, 0.0, lw, lh
+                        )
+                        bg_node = bg_snap.to_node()
+                        result["bg_opaque"] = (
+                            bool(bg_node.get_opaque_rect()[0]) if bg_node is not None else False
+                        )
 
                     # 2. Multi-step resize GPU readback: non-opaque node + 100% opaque pixels + 0 diffs
                     temp_win.realize()
@@ -690,6 +698,235 @@ class SmartShotModelTest(unittest.TestCase):
         self.assertEqual(result["draws_after_resize"], 2)
         self.assertEqual(result["resized_box"], PixelBox(10, 56, 155, 115))
         self.assertEqual(result["cursor_calls"], 2)
+
+    def test_gtk4_css_zero_deprecations_parsing_and_multiwindow_isolation(self) -> None:
+        overlay_src = (REPO_ROOT / "scripts" / "lib" / "smart_shot" / "overlay.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("get_style_context", overlay_src)
+        self.assertNotIn("load_from_data", overlay_src)
+
+        try:
+            import gi
+
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Gdk", "4.0")
+            gi.require_version("Adw", "1")
+            from gi.repository import Adw, Gdk, Gio, Gtk
+        except (ImportError, ValueError):
+            self.skipTest("GTK4 unavailable")
+
+        from smart_shot.overlay import OVERLAY_CSS, SmartShotWindow
+
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
+            self.skipTest("No graphical display available for GTK4 CSS probe")
+
+        for idx, (hex_col, _rgba) in enumerate(PALETTE):
+            self.assertIn(f"box.smart-shot-toolbar button.smart-shot-swatch.swatch-{idx}", OVERLAY_CSS)
+            self.assertIn(f"background-color: {hex_col};", OVERLAY_CSS)
+
+        result: dict[str, object] = {}
+
+        class _CssProbeApp(Adw.Application):
+            def __init__(self) -> None:
+                super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
+                self.daemon_mode = False
+                self.last_clipboard_provider = None
+
+            def do_activate(self) -> None:
+                disp = Gdk.Display.get_default()
+                assert disp is not None
+                overlay_parse_errors: list[str] = []
+                w1_parse_errors: list[str] = []
+                w2_parse_errors: list[str] = []
+
+                prov = Gtk.CssProvider()
+                prov.connect(
+                    "parsing-error",
+                    lambda _p, section, err: overlay_parse_errors.append(
+                        f"{section.to_string()}: {err.message}"
+                    ),
+                )
+                prov_added = False
+                win1: SmartShotWindow | None = None
+                win2: SmartShotWindow | None = None
+                win1_destroyed = False
+                win2_destroyed = False
+
+                try:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", DeprecationWarning)
+
+                        prov.load_from_string(OVERLAY_CSS)
+                        Gtk.StyleContext.add_provider_for_display(
+                            disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+                        )
+                        prov_added = True
+
+                        win1 = SmartShotWindow(self)  # type: ignore[arg-type]
+                        win2 = SmartShotWindow(self)  # type: ignore[arg-type]
+
+                        # Verify all 6 swatch buttons & selector ancestry on both windows
+                        swatch_checks: list[tuple[bool, list[str]]] = []
+                        for win in (win1, win2):
+                            toolbar_ok = isinstance(win.toolbar, Gtk.Box) and win.toolbar.has_css_class(
+                                "smart-shot-toolbar"
+                            )
+                            btn_ok = len(win.swatch_buttons) == len(PALETTE)
+                            classes_found: list[str] = []
+                            for idx, sw in enumerate(win.swatch_buttons):
+                                parent = sw.get_parent()
+                                expected_cls = f"swatch-{idx}"
+                                ok = (
+                                    isinstance(sw, Gtk.Button)
+                                    and parent is win.toolbar
+                                    and sw.has_css_class("smart-shot-swatch")
+                                    and sw.has_css_class(expected_cls)
+                                )
+                                btn_ok = btn_ok and ok
+                                classes_found.append(expected_cls)
+                            swatch_checks.append((toolbar_ok and btn_ok, classes_found))
+
+                        result["swatch_checks"] = swatch_checks
+                        result["scope1"] = win1._text_view_scope_class
+                        result["scope2"] = win2._text_view_scope_class
+                        result["scope_isolation"] = (
+                            win1._text_view_scope_class != win2._text_view_scope_class
+                            and win1.text_view.has_css_class("smart-shot-text-editor")
+                            and win2.text_view.has_css_class("smart-shot-text-editor")
+                            and win1.text_view.has_css_class(win1._text_view_scope_class)
+                            and not win1.text_view.has_css_class(win2._text_view_scope_class)
+                            and win2.text_view.has_css_class(win2._text_view_scope_class)
+                            and not win2.text_view.has_css_class(win1._text_view_scope_class)
+                        )
+                        result["both_registered"] = (
+                            win1._text_view_css_display is disp
+                            and win2._text_view_css_display is disp
+                        )
+
+                        win1.text_view_css.connect(
+                            "parsing-error",
+                            lambda _p, section, err: w1_parse_errors.append(
+                                f"{section.to_string()}: {err.message}"
+                            ),
+                        )
+                        win2.text_view_css.connect(
+                            "parsing-error",
+                            lambda _p, section, err: w2_parse_errors.append(
+                                f"{section.to_string()}: {err.message}"
+                            ),
+                        )
+
+                        # Apply distinct colors & font sizes to each window
+                        win1.color_index = 0
+                        win1.stroke_index = 0
+                        win1._apply_text_view_style()
+
+                        win2.color_index = 3
+                        win2.stroke_index = 2
+                        win2._apply_text_view_style()
+
+                        w1_css_text = win1.text_view_css.to_string()
+                        w2_css_text = win2.text_view_css.to_string()
+                        result["w1_css_scoped"] = (
+                            win1._text_view_scope_class in w1_css_text
+                            and " text {" in w1_css_text
+                            and win2._text_view_scope_class not in w1_css_text
+                        )
+                        result["w2_css_scoped"] = (
+                            win2._text_view_scope_class in w2_css_text
+                            and " text {" in w2_css_text
+                            and win1._text_view_scope_class not in w2_css_text
+                        )
+                        result["css_distinct"] = w1_css_text != w2_css_text
+
+                        # Destroying window 1 cleans up window 1 provider only; window 2 remains active
+                        win1.destroy()
+                        win1_destroyed = True
+                        result["w1_cleaned_after_destroy"] = win1._text_view_css_display is None
+                        result["w2_still_active"] = win2._text_view_css_display is disp
+
+                        # Window 1 cleanup_providers() is idempotent
+                        win1.cleanup_providers()
+                        result["w1_idempotent"] = win1._text_view_css_display is None
+
+                        # Window 2 can still restyle cleanly after window 1 teardown
+                        win2.color_index = 2
+                        win2.stroke_index = 1
+                        win2._apply_text_view_style()
+                        result["w2_still_active_after_restyle"] = (
+                            win2._text_view_css_display is disp
+                            and win2._text_view_scope_class in win2.text_view_css.to_string()
+                        )
+
+                        # Destroying window 2 cleans up window 2 provider; repeated cleanup is idempotent
+                        win2.destroy()
+                        win2_destroyed = True
+                        result["w2_cleaned_after_destroy"] = win2._text_view_css_display is None
+                        win2.cleanup_providers()
+                        result["w2_idempotent"] = win2._text_view_css_display is None
+
+                        Gtk.StyleContext.remove_provider_for_display(disp, prov)
+                        prov_added = False
+
+                    scripts_prefix = str((REPO_ROOT / "scripts").resolve())
+                    offending_warnings = [
+                        f"{w.filename}:{w.lineno}: {w.category.__name__}: {w.message}"
+                        for w in caught
+                        if issubclass(w.category, DeprecationWarning)
+                        and (
+                            os.path.abspath(w.filename).startswith(scripts_prefix)
+                            or any(
+                                tok in str(w.message)
+                                for tok in (
+                                    "Gtk.CssProvider",
+                                    "Gtk.StyleContext",
+                                    "Gtk.Widget",
+                                )
+                            )
+                        )
+                    ]
+                    result["overlay_parse_errors"] = overlay_parse_errors
+                    result["w1_parse_errors"] = w1_parse_errors
+                    result["w2_parse_errors"] = w2_parse_errors
+                    result["offending_warnings"] = offending_warnings
+                except Exception as exc:
+                    result["error"] = repr(exc)
+                finally:
+                    if win1 is not None and not win1_destroyed:
+                        win1.destroy()
+                    if win2 is not None and not win2_destroyed:
+                        win2.destroy()
+                    if prov_added:
+                        Gtk.StyleContext.remove_provider_for_display(disp, prov)
+                    self.quit()
+
+        _CssProbeApp().run([])
+        self.assertNotIn("error", result, f"GTK4 CSS probe failed: {result.get('error')}")
+        self.assertEqual(result["overlay_parse_errors"], [], "OVERLAY_CSS had CSS parsing errors")
+        self.assertEqual(result["w1_parse_errors"], [], "win1 text_view_css had CSS parsing errors")
+        self.assertEqual(result["w2_parse_errors"], [], "win2 text_view_css had CSS parsing errors")
+        self.assertEqual(
+            result["offending_warnings"],
+            [],
+            f"Unexpected GTK/project deprecation warnings: {result['offending_warnings']}",
+        )
+        expected_swatches = [f"swatch-{i}" for i in range(len(PALETTE))]
+        self.assertEqual(
+            result["swatch_checks"],
+            [(True, expected_swatches), (True, expected_swatches)],
+        )
+        self.assertTrue(result["scope_isolation"])
+        self.assertTrue(result["both_registered"])
+        self.assertTrue(result["w1_css_scoped"])
+        self.assertTrue(result["w2_css_scoped"])
+        self.assertTrue(result["css_distinct"])
+        self.assertTrue(result["w1_cleaned_after_destroy"])
+        self.assertTrue(result["w2_still_active"])
+        self.assertTrue(result["w1_idempotent"])
+        self.assertTrue(result["w2_still_active_after_restyle"])
+        self.assertTrue(result["w2_cleaned_after_destroy"])
+        self.assertTrue(result["w2_idempotent"])
 
     def test_parse_rejects_non_finite_floats(self) -> None:
         for bad_json in (
