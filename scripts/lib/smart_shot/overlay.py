@@ -239,7 +239,8 @@ def _save_export_scale_pref(scale: int, prefs_path: Path = PREFS_PATH) -> None:
         pass
 
 
-OVERLAY_CSS = """
+OVERLAY_CSS = (
+    """
 window.smart-shot-window,
 window.smart-shot-window.background {
     background-color: transparent;
@@ -331,6 +332,16 @@ textview.smart-shot-text-editor text {
     background-color: transparent;
 }
 """
+    + "\n"
+    + "\n\n".join(
+        f"box.smart-shot-toolbar button.smart-shot-swatch.swatch-{idx} {{\n"
+        f"    background-color: {hex_col};\n"
+        f"    background-image: none;\n"
+        f"}}"
+        for idx, (hex_col, _rgba) in enumerate(PALETTE)
+    )
+    + "\n"
+)
 
 
 def _make_rgba(r: float, g: float, b: float, a: float) -> Gdk.RGBA:
@@ -515,16 +526,34 @@ class SmartShotWindow(Gtk.Window):
 
         self.text_view = Gtk.TextView()
         self.text_view.add_css_class("smart-shot-text-editor")
+        self._text_view_scope_class = f"smart-shot-text-editor-{id(self)}"
+        self.text_view.add_css_class(self._text_view_scope_class)
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.text_view.set_accepts_tab(False)
         self.text_view.set_visible(False)
         self.text_view_css = Gtk.CssProvider()
-        self.text_view.get_style_context().add_provider(
-            self.text_view_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2
-        )
+        self._text_view_css_display: Gdk.Display | None = Gdk.Display.get_default()
+        if self._text_view_css_display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                self._text_view_css_display,
+                self.text_view_css,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+            )
+        self.connect("destroy", lambda *_args: self.cleanup_providers())
         self.fixed.put(self.text_view, 0, 0)
 
         self._install_controllers()
+
+    def cleanup_providers(self) -> None:
+        """Idempotently unregister per-window display CSS providers."""
+        display = self._text_view_css_display
+        if display is not None:
+            self._text_view_css_display = None
+            Gtk.StyleContext.remove_provider_for_display(display, self.text_view_css)
+
+    def destroy(self) -> None:
+        self.cleanup_providers()
+        super().destroy()
 
     # ------------------------------------------------------------------
     # Toolbar & Controllers
@@ -559,11 +588,9 @@ class SmartShotWindow(Gtk.Window):
         for idx, (hex_col, _rgba) in enumerate(PALETTE):
             sw = Gtk.Button()
             sw.add_css_class("smart-shot-swatch")
+            sw.add_css_class(f"swatch-{idx}")
             sw.set_focusable(False)
             sw.set_tooltip_text(hex_col)
-            prov = Gtk.CssProvider()
-            prov.load_from_data(f"button {{ background-color: {hex_col}; }}".encode("utf-8"))
-            sw.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
             sw.connect("clicked", self._on_color_clicked, idx)
             bar.append(sw)
             self.swatch_buttons.append(sw)
@@ -972,15 +999,17 @@ class SmartShotWindow(Gtk.Window):
         sy = mapper.sy if mapper else 1.0
         logical_font_px = max(12.0, self._current_font_size_px() / sy)
         hex_col = self._current_color_hex()
+        sel = f"textview.smart-shot-text-editor.{self._text_view_scope_class}"
         css = (
-            f"textview.smart-shot-text-editor {{"
+            f"{sel} {{"
             f" font-family: '{self.text_font_family}', 'Noto Sans CJK SC', sans-serif;"
             f" font-size: {logical_font_px:.1f}px;"
             f" font-weight: 600;"
             f" color: {hex_col};"
-            f" }}"
+            f" }}\n"
+            f"{sel} text {{ background-color: transparent; color: {hex_col}; }}"
         )
-        self.text_view_css.load_from_data(css.encode("utf-8"))
+        self.text_view_css.load_from_string(css)
 
     def _open_text_editor(self, lx: float, ly: float) -> None:
         mapper = self._current_mapper()
@@ -1748,7 +1777,7 @@ class SmartShotApplication(Adw.Application):
             display = Gdk.Display.get_default()
             if display is not None:
                 prov = Gtk.CssProvider()
-                prov.load_from_data(OVERLAY_CSS.encode("utf-8"))
+                prov.load_from_string(OVERLAY_CSS)
                 Gtk.StyleContext.add_provider_for_display(
                     display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
                 )

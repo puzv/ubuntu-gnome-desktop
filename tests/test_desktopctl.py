@@ -6,6 +6,7 @@ Strictly sandboxed: never mutates live $HOME or live dconf.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import importlib.machinery
@@ -532,6 +533,9 @@ class DesktopCtlTest(unittest.TestCase):
         dark_css_path = (
             REPO_ROOT / "themes" / "Marble-Capsule-Glass-dark" / "gnome-shell" / "gnome-shell.css"
         )
+        light_css_path = (
+            REPO_ROOT / "themes" / "Marble-Capsule-Glass-light" / "gnome-shell" / "gnome-shell.css"
+        )
         kimpanel_css_path = (
             REPO_ROOT / "extensions" / "overlays" / "kimpanel@kde.org" / "stylesheet.css"
         )
@@ -550,12 +554,18 @@ class DesktopCtlTest(unittest.TestCase):
             "themes/custom-overrides.css drifted from embedded tail of Marble-Capsule-Glass-dark gnome-shell.css",
         )
 
-        unsupported_st_css = (":not(", "var(--", "backdrop-filter")
+        self.assertTrue(light_css_path.is_file(), f"Missing {light_css_path}")
+        light_css_text = light_css_path.read_text(encoding="utf-8")
         kimpanel_css_text = kimpanel_css_path.read_text(encoding="utf-8")
-        for css_path, css_text in (
+        all_st_stylesheets = (
             (overrides_path, overrides_text),
+            (dark_css_path, dark_css_text),
+            (light_css_path, light_css_text),
             (kimpanel_css_path, kimpanel_css_text),
-        ):
+        )
+
+        unsupported_st_css = (":not(", "var(--", "backdrop-filter")
+        for css_path, css_text in all_st_stylesheets:
             for construct in unsupported_st_css:
                 self.assertNotIn(
                     construct,
@@ -564,11 +574,7 @@ class DesktopCtlTest(unittest.TestCase):
                 )
 
         # GNOME Shell St CSS only supports a single box-shadow per declaration
-        for css_path, css_text in (
-            (overrides_path, overrides_text),
-            (dark_css_path, dark_css_text),
-            (kimpanel_css_path, kimpanel_css_text),
-        ):
+        for css_path, css_text in all_st_stylesheets:
             for m in re.finditer(r"box-shadow\s*:([^;]+);", css_text):
                 stripped_val = re.sub(r"rgba?\([^)]*\)", "", m.group(1))
                 self.assertNotIn(
@@ -1107,6 +1113,994 @@ echo "MALFORMED_AND_DEFAULT_OK"
                 f"Malformed backup safety test failed:\n{res.stdout}\n{res.stderr}",
             )
             self.assertIn("MALFORMED_AND_DEFAULT_OK", res.stdout)
+
+    def test_reverse_deployment_coverage(self) -> None:
+        mod = load_desktopctl_module()
+        manifest = json.loads(
+            (REPO_ROOT / "manifest" / "components.json").read_text(encoding="utf-8")
+        )
+
+        covered_rels: set[str] = set()
+
+        for fm in mod.TRACKED_FILES:
+            covered_rels.add(fm.repo_rel)
+            if not fm.optional_in_live:
+                self.assertTrue(
+                    (REPO_ROOT / fm.repo_rel).is_file(),
+                    f"Missing tracked repo file: {fm.repo_rel}",
+                )
+
+        for repo_dir_rel, _ in mod.TRACKED_DIRS:
+            repo_dir = REPO_ROOT / repo_dir_rel
+            self.assertTrue(repo_dir.is_dir(), f"Missing tracked repo directory: {repo_dir_rel}")
+            for dirpath, dirnames, filenames in os.walk(repo_dir):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for fname in filenames:
+                    fpath = Path(dirpath) / fname
+                    if fpath.suffix.lower() in {".pyc", ".pyo"} or mod.is_forbidden_name(fpath):
+                        continue
+                    covered_rels.add(fpath.relative_to(REPO_ROOT).as_posix())
+
+        for fname in mod.KIMPANEL_OVERLAY_FILES:
+            rel = f"extensions/overlays/{mod.KIMPANEL_UUID}/{fname}"
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing Kimpanel overlay file: {rel}")
+            covered_rels.add(rel)
+
+        for uuid, files in mod.LOCAL_EXTENSIONS:
+            for fname in files:
+                rel = f"extensions/local/{uuid}/{fname}"
+                self.assertTrue(
+                    (REPO_ROOT / rel).is_file(), f"Missing local extension file: {rel}"
+                )
+                covered_rels.add(rel)
+
+        # Manifest-to-desktopctl alignment
+        self.assertEqual(
+            {u for u, _ in mod.LOCAL_EXTENSIONS},
+            {e["uuid"] for e in manifest["extensions"] if e.get("source") == "local"},
+            "LOCAL_EXTENSIONS in bin/desktopctl drifted from local extensions in manifest/components.json",
+        )
+        self.assertEqual(
+            {e["uuid"] for e in manifest["extensions"] if e.get("has_overlay")},
+            {mod.KIMPANEL_UUID},
+            "Overlay extensions in manifest/components.json drifted from KIMPANEL_UUID in bin/desktopctl",
+        )
+
+        # Explicit special-handled repo files (templated/archived/optional/repo-only)
+        covered_rels.update(
+            {
+                mod.MONITORS_REPO_REL,
+                mod.DCONF_TEMPLATE_PATH.relative_to(REPO_ROOT).as_posix(),
+                mod.CURSOR_ARCHIVE_PATH.relative_to(REPO_ROOT).as_posix(),
+                mod.CURSOR_SHA256_PATH.relative_to(REPO_ROOT).as_posix(),
+                "themes/custom-overrides.css",
+            }
+        )
+
+        uncovered: list[str] = []
+        for root_name in ("configs", "scripts", "extensions", "themes", "dconf", "assets"):
+            root_dir = REPO_ROOT / root_name
+            self.assertTrue(root_dir.is_dir(), f"Missing deployable root directory: {root_name}")
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+                for fname in sorted(filenames):
+                    fpath = Path(dirpath) / fname
+                    if fpath.suffix.lower() in {".pyc", ".pyo"} or mod.is_forbidden_name(fpath):
+                        continue
+                    rel = fpath.relative_to(REPO_ROOT).as_posix()
+                    if rel not in covered_rels:
+                        uncovered.append(rel)
+
+        self.assertEqual(
+            uncovered,
+            [],
+            "Unregistered deployable files found on disk. Register new files in bin/desktopctl "
+            "(TRACKED_FILES, TRACKED_DIRS, LOCAL_EXTENSIONS, or KIMPANEL_OVERLAY_FILES) or "
+            f"explicitly account for them in test_reverse_deployment_coverage: {uncovered}",
+        )
+
+    def test_cli_bootstrap_help_matches_manifest_extension_count(self) -> None:
+        ext_count = len(
+            json.loads(
+                (REPO_ROOT / "manifest" / "components.json").read_text(encoding="utf-8")
+            )["extensions"]
+        )
+        expected_label = f"{ext_count} extensions"
+
+        res_boot = run_desktopctl("bootstrap", "--help")
+        self.assertEqual(
+            res_boot.returncode,
+            0,
+            f"bootstrap --help failed:\n{res_boot.stdout}\n{res_boot.stderr}",
+        )
+        self.assertIn(expected_label, re.sub(r"\s+", " ", res_boot.stdout))
+
+        res_top = run_desktopctl("--help")
+        self.assertEqual(
+            res_top.returncode,
+            0,
+            f"--help failed:\n{res_top.stdout}\n{res_top.stderr}",
+        )
+        self.assertIn(expected_label, re.sub(r"\s+", " ", res_top.stdout))
+
+    def test_shell_scripts_and_gschemas_valid(self) -> None:
+        if shutil.which("bash"):
+            script_path = REPO_ROOT / "scripts" / "bin" / "restore-gnome-default.sh"
+            self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+            res = subprocess.run(
+                ["bash", "-n", str(script_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"bash -n failed for {script_path}:\n{res.stdout}\n{res.stderr}",
+            )
+
+        if shutil.which("glib-compile-schemas"):
+            local_ext_root = REPO_ROOT / "extensions" / "local"
+            schema_dirs = sorted(
+                p for p in local_ext_root.rglob("schemas") if p.is_dir()
+            )
+            self.assertGreater(
+                len(schema_dirs),
+                0,
+                f"Expected at least one schemas directory under {local_ext_root}",
+            )
+            for schema_dir in schema_dirs:
+                xml_files = sorted(schema_dir.glob("*.gschema.xml"))
+                self.assertGreater(
+                    len(xml_files),
+                    0,
+                    f"Expected at least one *.gschema.xml file in {schema_dir}",
+                )
+                res = subprocess.run(
+                    ["glib-compile-schemas", "--strict", "--dry-run", str(schema_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"glib-compile-schemas failed for {schema_dir}:\n{res.stdout}\n{res.stderr}",
+                )
+
+    @staticmethod
+    def _find_pygobject_ast_violations(source: str, label: str) -> list[str]:
+        tree = ast.parse(source, filename=label)
+        violations: list[str] = []
+        for node in ast.walk(tree):
+            lineno = getattr(node, "lineno", "?")
+            if isinstance(node, ast.Attribute) and node.attr in {
+                "append_cairo",
+                "append_scaled_texture",
+            }:
+                tag = (
+                    "[pygobject/gi-cairo-absent]"
+                    if node.attr == "append_cairo"
+                    else "[gtk4/wayland-fractional-gsk-and-2x-redact]"
+                )
+                violations.append(f"{label}:{lineno}: banned .{node.attr} access ({tag})")
+            if isinstance(node, ast.Name) and node.id == "PangoCairo":
+                violations.append(
+                    f"{label}:{lineno}: banned PangoCairo reference ([pygobject/gi-cairo-absent])"
+                )
+            if isinstance(node, ast.Attribute) and node.attr == "PangoCairo":
+                violations.append(
+                    f"{label}:{lineno}: banned PangoCairo attribute ([pygobject/gi-cairo-absent])"
+                )
+            if isinstance(node, ast.alias) and (
+                "PangoCairo" in node.name
+                or (node.asname is not None and "PangoCairo" in node.asname)
+            ):
+                violations.append(
+                    f"{label}:{lineno}: banned PangoCairo import ([pygobject/gi-cairo-absent])"
+                )
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr.startswith("init")
+                and isinstance(node.func.value, ast.Call)
+            ):
+                ctor_expr = ast.unparse(node.func.value.func)
+                if any(ctor_expr.endswith(t) for t in ("RoundedRect", "Rect", "Point")):
+                    violations.append(
+                        f"{label}:{lineno}: banned chained {ctor_expr}().{node.func.attr}(...) "
+                        "([pygobject/gsk-plain-struct-uaf])"
+                    )
+        return violations
+
+    def test_python_ast_bans_known_pygobject_crash_patterns(self) -> None:
+        smart_shot_lib_files = sorted(
+            (REPO_ROOT / "scripts" / "lib" / "smart_shot").glob("*.py")
+        )
+        self.assertGreater(
+            len(smart_shot_lib_files),
+            0,
+            "Expected Python modules under scripts/lib/smart_shot/",
+        )
+
+        gui_runtime_files = [
+            REPO_ROOT / "scripts" / "bin" / "smart-shot",
+            REPO_ROOT / "scripts" / "bin" / "wechat-smart-launch",
+            *smart_shot_lib_files,
+        ]
+        all_python_files = [
+            REPO_ROOT / "bin" / "desktopctl",
+            *gui_runtime_files,
+        ]
+        audit_script = (
+            REPO_ROOT
+            / ".agents"
+            / "skills"
+            / "desktop-health-audit"
+            / "scripts"
+            / "collect_audit_metrics.py"
+        )
+        if audit_script.is_file():
+            all_python_files.append(audit_script)
+
+        sources: dict[Path, str] = {}
+        for py_path in all_python_files:
+            self.assertTrue(py_path.is_file(), f"Missing Python source: {py_path}")
+            source = py_path.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(py_path))
+            sources[py_path] = source
+
+        violations: list[str] = []
+        for py_path in gui_runtime_files:
+            rel = py_path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(self._find_pygobject_ast_violations(sources[py_path], rel))
+
+        self.assertEqual(
+            violations,
+            [],
+            "Banned PyGObject crash patterns detected:\n" + "\n".join(violations),
+        )
+
+        # Negative and positive fixture assertions to prove guardrail catches real regressions
+        bad_fixture = (
+            "from gi.repository import Graphene, Gsk, PangoCairo as PC\n"
+            "def f(snapshot, rect, tex):\n"
+            "    snapshot.append_cairo(rect)\n"
+            "    snapshot.append_scaled_texture(tex, 0, rect)\n"
+            "    rr = Gsk.RoundedRect().init_from_rect(rect, 4.0)\n"
+            "    r = Graphene.Rect().init(0, 0, 10, 10)\n"
+            "    p = Graphene.Point().init(1, 2)\n"
+            "    return rr, r, p, PC\n"
+        )
+        bad_hits = self._find_pygobject_ast_violations(bad_fixture, "fixture_bad.py")
+        joined_hits = "\n".join(bad_hits)
+        self.assertIn("append_cairo", joined_hits)
+        self.assertIn("append_scaled_texture", joined_hits)
+        self.assertIn("PangoCairo", joined_hits)
+        self.assertIn("Gsk.RoundedRect().init_from_rect", joined_hits)
+        self.assertIn("Graphene.Rect().init", joined_hits)
+        self.assertIn("Graphene.Point().init", joined_hits)
+
+        good_fixture = (
+            "from gi.repository import Graphene, Gsk\n"
+            "def g(snapshot, rect, tex):\n"
+            "    rr = Gsk.RoundedRect()\n"
+            "    rr.init_from_rect(rect, 4.0)\n"
+            "    r = Graphene.Rect()\n"
+            "    r.init(0, 0, 10, 10)\n"
+            "    p = Graphene.Point()\n"
+            "    p.init(1, 2)\n"
+            "    snapshot.append_texture(tex, rect)\n"
+            "    return rr, r, p\n"
+        )
+        self.assertEqual(self._find_pygobject_ast_violations(good_fixture, "fixture_good.py"), [])
+
+    def test_audit_collector_readonly_safety_and_redaction(self) -> None:
+        collector_path = (
+            REPO_ROOT
+            / ".agents"
+            / "skills"
+            / "desktop-health-audit"
+            / "scripts"
+            / "collect_audit_metrics.py"
+        )
+        self.assertTrue(collector_path.is_file(), f"Missing {collector_path}")
+
+        with tempfile.TemporaryDirectory(prefix="audit-collector-test-") as td:
+            td_path = Path(td)
+            base_clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+            }
+            base_clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            # 1. Option-shaped --since, explicit empty --since=, and home-containing --since
+            probe_path = td_path / "probe-option-injection"
+            probe_sentinel = td_path / "existing-sentinel"
+            probe_sentinel.write_text("sentinel-intact\n", encoding="utf-8")
+            for bad_target in (probe_path, probe_sentinel):
+                res_inj = subprocess.run(
+                    [sys.executable, "-B", str(collector_path), f"--since=--output={bad_target}"],
+                    cwd=str(REPO_ROOT),
+                    env=base_clean_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(res_inj.returncode, 2, "Collector must exit 2 on option-shaped --since")
+            self.assertFalse(probe_path.exists(), "Option-shaped --since created a file!")
+            self.assertEqual(
+                probe_sentinel.read_text(encoding="utf-8"),
+                "sentinel-intact\n",
+                "Option-shaped --since modified or deleted an existing sentinel file!",
+            )
+
+            res_empty = subprocess.run(
+                [sys.executable, "-B", str(collector_path), "--since="],
+                cwd=str(REPO_ROOT),
+                env=base_clean_env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(res_empty.returncode, 2, "Explicit empty --since= must fail closed")
+
+            # Invalid --since containing $HOME must scrub home path in stderr diagnostic
+            real_home = td_path / "real_home"
+            real_home.mkdir()
+            link_home = td_path / "link_home"
+            link_home.symlink_to(real_home)
+            home_err_env = {**base_clean_env, "HOME": str(link_home)}
+            res_home_err = subprocess.run(
+                [sys.executable, "-B", str(collector_path), f"--since={link_home}/badref"],
+                cwd=str(REPO_ROOT),
+                env=home_err_env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(res_home_err.returncode, 2)
+            self.assertNotIn(str(link_home), res_home_err.stderr)
+            self.assertNotIn(str(real_home.resolve()), res_home_err.stderr)
+            self.assertIn("$HOME/badref", res_home_err.stderr)
+
+            # 2. Default mode must report opt-in runtime checks as NOT_RUN
+            res_def = subprocess.run(
+                [sys.executable, "-B", str(collector_path)],
+                cwd=str(REPO_ROOT),
+                env=base_clean_env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(res_def.returncode, 0, res_def.stderr)
+            data = json.loads(res_def.stdout)
+            for opt_key in ("unittest", "desktopctl_status", "desktopctl_diff", "journal"):
+                self.assertEqual(data["verification"][opt_key]["status"], "NOT_RUN")
+
+            # 3. Module-level checks: OID regex, home scrubbing, escaping deprecations, failed git, isolated git
+            loader = importlib.machinery.SourceFileLoader("audit_collector_under_test", str(collector_path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            assert spec is not None
+            cmod = importlib.util.module_from_spec(spec)
+            sys.modules[loader.name] = cmod
+            loader.exec_module(cmod)
+
+            # Intermediate-length OID (e.g. 50 hex chars) must be rejected; 40 and 64 accepted
+            self.assertTrue(bool(cmod.HEX_OID_RE.fullmatch("a" * 40)))
+            self.assertTrue(bool(cmod.HEX_OID_RE.fullmatch("a" * 64)))
+            self.assertFalse(bool(cmod.HEX_OID_RE.fullmatch("a" * 50)))
+
+            # Symlinked $HOME scrubbing (lexical and resolved spellings both redacted)
+            with mock.patch.dict(os.environ, {"HOME": str(link_home)}):
+                sample = f"lex={link_home}/a res={real_home.resolve()}/b"
+                self.assertEqual(cmod.scrub_home(sample), "lex=$HOME/a res=$HOME/b")
+
+            # classify_desktopctl_status table-driven classification contract
+            status_cases = (
+                (1, [], "FAIL"),
+                (0, ["[MISS] foo"], "FAIL"),
+                (0, ["[MISS] foo", "[WARN] bar"], "FAIL"),
+                (0, ["[WARN] Could not inspect live dconf: bus error"], "FAIL"),
+                (0, ["[WARN] smart-shot (bin_exec=True, unit=True, active=False)"], "DRIFT"),
+                (0, ["[WARN] gtk-4.0/gtk.css absent (FOUND $HOME/.config/gtk-4.0/gtk.css)"], "DRIFT"),
+                (
+                    0,
+                    ["[WARN] $HOME/.local/share/fonts/windows (2 font files; core msyh/segoeui/consola=False)"],
+                    "DRIFT",
+                ),
+                (0, ["[WARN] unknown warning"], "DRIFT"),
+                (0, ["[DIFF] configs/fcitx5/config"], "DRIFT"),
+                (0, [], "PASS"),
+            )
+            for rc_val, lines_val, expected_status in status_cases:
+                with self.subTest(rc=rc_val, non_ok=lines_val):
+                    self.assertEqual(
+                        cmod.classify_desktopctl_status(rc_val, lines_val),
+                        expected_status,
+                    )
+
+            # dedup_journal keeps newest unique entries in chronological order without mutating input
+            journal_lines = [
+                "t1 host u[1]: A",
+                "t2 host u[1]: B",
+                "t3 host u[1]: A",
+                "t4 host u[1]: C",
+            ]
+            journal_orig = list(journal_lines)
+            self.assertEqual(
+                cmod.dedup_journal(journal_lines, 3),
+                ["t2 host u[1]: B", "t3 host u[1]: A", "t4 host u[1]: C"],
+            )
+            self.assertEqual(
+                cmod.dedup_journal(journal_lines, 2),
+                ["t3 host u[1]: A", "t4 host u[1]: C"],
+            )
+            self.assertEqual(cmod.dedup_journal(journal_lines, 0), [])
+            self.assertEqual(cmod.dedup_journal(journal_lines, -1), [])
+            self.assertEqual(journal_lines, journal_orig)
+
+            with mock.patch.dict(os.environ, {"HOME": str(link_home)}):
+                noisy_journal = [
+                    "-- Boot 0123456789abcdef",
+                    "   ",
+                    f"t1 host u[1]: failed reading {link_home}/cfg",
+                    "-- No entries --",
+                    f"t2 host u[1]: failed reading {real_home.resolve()}/cfg",
+                ]
+                self.assertEqual(
+                    cmod.dedup_journal(noisy_journal, 5),
+                    ["t2 host u[1]: failed reading $HOME/cfg"],
+                )
+
+            # Extensionless ownership + path traversal & escaping-symlink rejection
+            fake_root = td_path / "fake_repo"
+            (fake_root / "scripts" / "bin").mkdir(parents=True)
+            (fake_root / "scripts" / "bin" / "smart-shot").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            outside_file = td_path / "outside.py"
+            outside_file.write_text("# outside\n", encoding="utf-8")
+            esc_link = fake_root / "esc_link.py"
+            esc_link.symlink_to(outside_file)
+            fake_out = (
+                f"test_x ... {fake_root / 'scripts/bin/smart-shot'}:42: DeprecationWarning: extless warn\n"
+                f"{fake_root}/../outside.py:7: DeprecationWarning: abs traversal warn\n"
+                "../outside.py:8: DeprecationWarning: rel traversal warn\n"
+                f"{esc_link}:9: DeprecationWarning: symlink escape warn\n"
+                "/usr/lib/python3/dist-packages/gi/events.py:803: DeprecationWarning: gi warn\n"
+            )
+            proj_w, ext_w = cmod.parse_deprecations(fake_out, fake_root)
+            self.assertEqual(proj_w, ["scripts/bin/smart-shot:42: DeprecationWarning: extless warn"])
+            self.assertEqual(len(ext_w), 4)
+
+            # Failed git status must yield dirty_count=None and status="ERROR", and run_git must set GIT_NO_LAZY_FETCH=1
+            recorded_envs: list[dict[str, str] | None] = []
+
+            def fake_run_cmd(cmd, *, timeout=30, py_env=False, extra_env=None, cwd=None):
+                recorded_envs.append(extra_env)
+                if "status" in cmd:
+                    return 128, "", "fatal: simulated git status failure"
+                return 0, "main\n", ""
+
+            with mock.patch.object(cmod, "run_cmd", side_effect=fake_run_cmd):
+                failed_bl = cmod.collect_git_baseline(None, 5)
+            self.assertEqual(failed_bl["status"], "ERROR")
+            self.assertIsNone(failed_bl["dirty_count"])
+            self.assertTrue(any("status:" in e for e in failed_bl["git_errors"]))
+            self.assertTrue(
+                all(
+                    e is not None and e.get("GIT_OPTIONAL_LOCKS") == "0" and e.get("GIT_NO_LAZY_FETCH") == "1"
+                    for e in recorded_envs
+                )
+            )
+
+            # Isolated temporary Git repository fixture with outer disposable repo & sentinel protection
+            if shutil.which("git"):
+                git_iso_env = {
+                    **base_clean_env,
+                    "HOME": str(real_home),
+                    "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                }
+                # Outer disposable repo simulating inherited GIT_DIR / GIT_INDEX_FILE pollution
+                outer_repo = td_path / "outer_repo"
+                outer_repo.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=outer_repo, env=git_iso_env, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=outer_repo, env=git_iso_env, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=outer_repo, env=git_iso_env, check=True)
+                outer_sentinel = outer_repo / "sentinel.txt"
+                outer_sentinel.write_text("keep-me\n", encoding="utf-8")
+                subprocess.run(["git", "add", "sentinel.txt"], cwd=outer_repo, env=git_iso_env, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "outer"], cwd=outer_repo, env=git_iso_env, check=True)
+                outer_idx = outer_repo / ".git" / "index"
+                outer_idx_before = outer_idx.read_bytes()
+                outer_mtime_before = outer_idx.stat().st_mtime_ns
+                outer_cfg_before = (outer_repo / ".git" / "config").read_bytes()
+
+                # Simulate polluted inherited GIT_* env pointing at outer_repo, then strip GIT_* inside fixture
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_DIR": str(outer_repo / ".git"),
+                        "GIT_WORK_TREE": str(outer_repo),
+                        "GIT_INDEX_FILE": str(outer_idx),
+                    },
+                ):
+                    inner_iso_env = {
+                        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "HOME": str(real_home),
+                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                    }
+                    repo_tmp = td_path / "repo"
+                    repo_tmp.mkdir()
+                    subprocess.run(["git", "init", "-q"], cwd=repo_tmp, env=inner_iso_env, check=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo_tmp, env=inner_iso_env, check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_tmp, env=inner_iso_env, check=True)
+                    tracked = repo_tmp / "file.txt"
+                    tracked.write_text("v1\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "file.txt"], cwd=repo_tmp, env=inner_iso_env, check=True)
+                    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_tmp, env=inner_iso_env, check=True)
+                    os.utime(tracked, (1_700_000_000, 1_700_000_000))
+                    idx = repo_tmp / ".git" / "index"
+                    before_bytes = idx.read_bytes()
+                    before_mtime = idx.stat().st_mtime_ns
+
+                    with mock.patch.dict(os.environ, inner_iso_env, clear=True):
+                        bl = cmod.collect_git_baseline(None, 5, cwd=repo_tmp)
+                        self.assertEqual(bl["status"], "OK")
+                        self.assertEqual(bl["dirty_count"], 0)
+                        self.assertEqual(idx.read_bytes(), before_bytes)
+                        self.assertEqual(idx.stat().st_mtime_ns, before_mtime)
+                        with self.assertRaises(ValueError):
+                            cmod.collect_git_baseline(f"--output={td_path / 'evil.txt'}", 5, cwd=repo_tmp)
+                        self.assertFalse((td_path / "evil.txt").exists())
+
+                self.assertEqual(outer_sentinel.read_text(encoding="utf-8"), "keep-me\n")
+                self.assertEqual(outer_idx.read_bytes(), outer_idx_before)
+                self.assertEqual(outer_idx.stat().st_mtime_ns, outer_mtime_before)
+                self.assertEqual((outer_repo / ".git" / "config").read_bytes(), outer_cfg_before)
+
+    def test_kimpanel_pango_markup_light_foregrounds(self) -> None:
+        """Kimpanel inline Pango foregrounds must stay light for dark Liquid Glass popups.
+
+        kimpanel@kde.org/panel.js overrides St/Clutter CSS via inline Pango
+        `<span foreground="...">` markup inside setLookupTableCursor(), so dark
+        colors like #1e293b render candidates unreadable on dark glass panels.
+        """
+        panel_path = REPO_ROOT / "extensions" / "overlays" / "kimpanel@kde.org" / "panel.js"
+        self.assertTrue(panel_path.is_file(), f"Missing {panel_path}")
+        src = panel_path.read_text(encoding="utf-8")
+
+        start = src.find("setLookupTableCursor(")
+        self.assertNotEqual(start, -1, "Missing setLookupTableCursor() in kimpanel panel.js")
+        open_brace = src.find("{", start)
+        self.assertNotEqual(open_brace, -1, "Missing opening brace for setLookupTableCursor()")
+        depth = 0
+        end = -1
+        for idx in range(open_brace, len(src)):
+            ch = src[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        self.assertGreater(end, open_brace, "Unterminated setLookupTableCursor() block")
+        block = src[start:end].lower()
+
+        for expected_color in ("#f8fafc", "#cbd5e1", "#dbeafe", "#ffffff"):
+            self.assertIn(
+                expected_color,
+                block,
+                f"Expected light Pango color {expected_color} in setLookupTableCursor()",
+            )
+        self.assertNotIn(
+            "#1e293b",
+            block,
+            "Dark foreground #1e293b must not appear in setLookupTableCursor()",
+        )
+
+    def test_fcitx5_shift_trigger_config_contract(self) -> None:
+        """Fcitx5 Shift triggers must live under [Hotkey/TriggerKeys], never AltTriggerKeys.
+
+        Fcitx5 ignores [Hotkey/AltTriggerKeys] whenever a new input context starts
+        inactive (English), forcing Ctrl+Space in every newly opened application.
+        """
+        cfg_path = REPO_ROOT / "configs" / "fcitx5" / "config"
+        self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
+
+        sections: dict[str, dict[str, str]] = {}
+        current_section: str | None = None
+        for raw_line in cfg_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current_section = line[1:-1].strip()
+                sections.setdefault(current_section, {})
+                continue
+            if "=" in line and current_section is not None:
+                key, val = line.split("=", 1)
+                sections[current_section][key.strip()] = val.strip()
+
+        self.assertIn("Hotkey/TriggerKeys", sections)
+        trigger_vals = set(sections["Hotkey/TriggerKeys"].values())
+        for expected_key in ("Shift_L", "Shift_R", "Control+space"):
+            self.assertIn(
+                expected_key,
+                trigger_vals,
+                f"Missing {expected_key!r} in [Hotkey/TriggerKeys]",
+            )
+
+        self.assertIn("Hotkey", sections)
+        self.assertEqual(sections["Hotkey"].get("AltTriggerKeys"), "")
+        self.assertEqual(sections["Hotkey"].get("ModifierOnlyKeyTimeout"), "250")
+
+        self.assertIn("Behavior", sections)
+        self.assertEqual(sections["Behavior"].get("ShareInputState"), "Program")
+
+    def test_environment_d_path_override_sort_order(self) -> None:
+        """Active PATH= assignments in configs/environment.d/ must live only in 999-*.conf.
+
+        systemd-environment-d-generator evaluates all environment.d directories in
+        a single filename-sorted pass, so Ubuntu's /usr/lib/environment.d/99-environment.conf
+        and 990-snapd.conf overwrite PATH set by lower-numbered user files.
+        """
+        env_dir = REPO_ROOT / "configs" / "environment.d"
+        self.assertTrue(env_dir.is_dir(), f"Missing {env_dir}")
+        conf_files = sorted(env_dir.glob("*.conf"))
+        self.assertGreater(len(conf_files), 0, "Expected *.conf files in configs/environment.d/")
+
+        path_files: list[str] = []
+        for conf in conf_files:
+            for raw_line in conf.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if re.match(r"^(?:export\s+)?PATH\s*=", line):
+                    path_files.append(conf.name)
+                    self.assertTrue(
+                        conf.name.startswith("999-"),
+                        f"Active PATH= assignment in {conf.name} must live in a 999-*.conf file",
+                    )
+
+        self.assertGreater(
+            len(path_files),
+            0,
+            "Expected at least one 999-*.conf file defining PATH= in configs/environment.d/",
+        )
+
+    def test_smart_screenshot_extension_uses_main_activate_window(self) -> None:
+        """SmartShot extension must activate via Main.activateWindow(), never raw win.activate().
+
+        Calling metaWindow.activate(ts) from an Overview-enabled keybinding leaves
+        GNOME Shell Overview open holding the input grab.
+        """
+        ext_path = (
+            REPO_ROOT
+            / "extensions"
+            / "local"
+            / "smart-screenshot@ubuntu-gnome-desktop"
+            / "extension.js"
+        )
+        self.assertTrue(ext_path.is_file(), f"Missing {ext_path}")
+        src = ext_path.read_text(encoding="utf-8")
+
+        self.assertIn("Main.activateWindow(", src)
+        self.assertIsNone(
+            re.search(r"\b(?:win|metaWindow|meta_window)\.activate\s*\(", src),
+            "Raw win.activate() / metaWindow.activate() must not be used in smart-screenshot extension.js",
+        )
+
+    def test_wechat_desktop_template_contract(self) -> None:
+        """wechat.desktop.in must disable StartupNotify and route Exec through wechat-smart-launch.
+
+        Closing Linux WeChat to the tray leaves zero mapped windows; StartupNotify=true
+        with direct /usr/bin/wechat execution stalls the cursor for ~15s instead of raising tray.
+        """
+        tmpl_path = REPO_ROOT / "configs" / "applications" / "wechat.desktop.in"
+        self.assertTrue(tmpl_path.is_file(), f"Missing {tmpl_path}")
+
+        kv: dict[str, str] = {}
+        for raw_line in tmpl_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("[") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            kv[key.strip()] = val.strip()
+
+        self.assertEqual(kv.get("StartupNotify"), "false")
+        self.assertEqual(kv.get("Exec"), "__HOME__/.local/bin/wechat-smart-launch %U")
+
+    def test_wechat_smart_launch_unit_behavior(self) -> None:
+        """Sandboxed unit tests for scripts/bin/wechat-smart-launch (no live WeChat or D-Bus)."""
+        try:
+            import gi
+
+            gi.require_version("Gio", "2.0")
+            gi.require_version("GLib", "2.0")
+            from gi.repository import GLib
+        except (ImportError, ValueError):
+            self.skipTest("PyGObject Gio/GLib unavailable for wechat-smart-launch unit tests")
+
+        script_path = REPO_ROOT / "scripts" / "bin" / "wechat-smart-launch"
+        self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+
+        loader = importlib.machinery.SourceFileLoader("wechat_smart_launch_under_test", str(script_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        wmod = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = wmod
+        loader.exec_module(wmod)
+
+        # 1. POSIX ERE escaping escapes only POSIX ERE metacharacters (never '-' or '/')
+        raw_path = r"/opt/my-app v1.0+test(a)[b]\c^$*?{}|~"
+        escaped = wmod._escape_posix_ere(raw_path)
+        self.assertEqual(escaped, r"/opt/my-app v1\.0\+test\(a\)\[b\]\\c\^\$\*\?\{\}\|~")
+        self.assertNotIn(r"\-", escaped)
+        self.assertNotIn(r"\/", escaped)
+
+        # 2. Recursion guard rejects symlinks pointing back to wechat-smart-launch
+        with tempfile.TemporaryDirectory(prefix="wechat-launch-test-") as td:
+            td_path = Path(td)
+            self_link = td_path / "wechat"
+            self_link.symlink_to(script_path)
+
+            self.assertTrue(wmod._is_self_executable(str(self_link)))
+            self.assertTrue(wmod._is_self_executable(str(script_path)))
+            self.assertTrue(wmod._is_self_executable("/tmp/fake/wechat-smart-launch"))
+
+            with (
+                mock.patch.object(wmod.shutil, "which", return_value=str(self_link)),
+                mock.patch.object(wmod.os.path, "isfile", return_value=False),
+            ):
+                self.assertIsNone(wmod._resolve_wechat_binary())
+                self.assertEqual(
+                    wmod._candidate_wechat_paths(),
+                    ("/usr/bin/wechat", "/opt/wechat/wechat"),
+                )
+
+            # Fallback to /usr/bin/wechat when PATH resolves to self symlink
+            with (
+                mock.patch.object(wmod.shutil, "which", return_value=str(self_link)),
+                mock.patch.object(wmod.os.path, "isfile", side_effect=lambda p: p == "/usr/bin/wechat"),
+                mock.patch.object(wmod.os, "access", side_effect=lambda p, m: p == "/usr/bin/wechat"),
+            ):
+                self.assertEqual(wmod._resolve_wechat_binary(), "/usr/bin/wechat")
+
+            # Safe custom binary + symlink includes both lexical and realpath
+            real_dir = td_path / "custom+dir (1)"
+            real_dir.mkdir()
+            real_bin = real_dir / "wechat-bin"
+            real_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(real_bin, 0o755)
+            custom_link = td_path / "wechat-custom"
+            custom_link.symlink_to(real_bin)
+
+            with mock.patch.object(wmod.shutil, "which", return_value=str(custom_link)):
+                resolved = wmod._resolve_wechat_binary()
+                self.assertEqual(resolved, str(custom_link))
+                cands = wmod._candidate_wechat_paths(resolved)
+                self.assertEqual(
+                    cands,
+                    (
+                        "/usr/bin/wechat",
+                        "/opt/wechat/wechat",
+                        str(custom_link),
+                        str(real_bin.resolve()),
+                    ),
+                )
+
+            # main() refuses to execv a self-executable or missing binary
+            with (
+                mock.patch.object(wmod.sys, "argv", ["wechat-smart-launch"]),
+                mock.patch.object(wmod, "_resolve_wechat_binary", return_value=str(self_link)),
+                mock.patch.object(wmod, "is_wechat_running", return_value=False),
+                mock.patch.object(wmod.os, "execv") as mock_execv,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    wmod.main()
+                self.assertEqual(cm.exception.code, 127)
+                mock_execv.assert_not_called()
+
+        # 3. is_wechat_running exit-code handling (0 -> True, 1 -> False, 2 -> False + stderr)
+        recorded_cmds: list[list[str]] = []
+
+        def _make_pgrep(rc: int):
+            def _fake_run(cmd, **kwargs):
+                recorded_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(args=cmd, returncode=rc)
+
+            return _fake_run
+
+        with mock.patch.object(wmod.subprocess, "run", side_effect=_make_pgrep(0)):
+            self.assertTrue(wmod.is_wechat_running("/opt/my-dir/wechat+1.0"))
+        self.assertEqual(recorded_cmds[-1][:4], ["pgrep", "-u", str(os.getuid()), "-f"])
+        self.assertIn(r"/opt/my-dir/wechat\+1\.0", recorded_cmds[-1][4])
+        self.assertTrue(recorded_cmds[-1][4].startswith("^("))
+        self.assertTrue(recorded_cmds[-1][4].endswith(")($| )"))
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(wmod.subprocess, "run", side_effect=_make_pgrep(1)),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            self.assertFalse(wmod.is_wechat_running("/usr/bin/wechat"))
+        self.assertEqual(err_buf.getvalue(), "")
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(wmod.subprocess, "run", side_effect=_make_pgrep(2)),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            self.assertFalse(wmod.is_wechat_running("/usr/bin/wechat"))
+        self.assertIn("pgrep", err_buf.getvalue().lower())
+
+        # 4. find_wechat_sni, find_show_item_id, wake_wechat, DBUS fallback, and --dry-run
+        class _FakeVariant:
+            def __init__(self, value):
+                self._value = value
+
+            def unpack(self):
+                return self._value
+
+        class _FakeBus:
+            def __init__(self, names, id_map, menu_items):
+                self._names = names
+                self._id_map = id_map
+                self._menu_items = menu_items
+                self.calls: list[tuple[str, str, str, str, object]] = []
+
+            def call_sync(self, bus_name, obj_path, iface, method, params, *_args):
+                self.calls.append((bus_name, obj_path, iface, method, params))
+                if method == "ListNames":
+                    return _FakeVariant((self._names,))
+                if method == "Get":
+                    val = self._id_map.get(bus_name)
+                    if isinstance(val, Exception):
+                        raise val
+                    return _FakeVariant((val,))
+                if method == "GetLayout":
+                    return _FakeVariant((1, (0, {}, self._menu_items)))
+                return _FakeVariant(())
+
+        sni_bus = _FakeBus(
+            names=[
+                ":1.42",
+                "org.kde.StatusNotifierItem-10-1",
+                "org.kde.StatusNotifierItem-20-1",
+                "org.kde.StatusNotifierItem-30-1",
+            ],
+            id_map={
+                "org.kde.StatusNotifierItem-10-1": RuntimeError("dead service"),
+                "org.kde.StatusNotifierItem-20-1": "fcitx",
+                "org.kde.StatusNotifierItem-30-1": "WeChat",
+            },
+            menu_items=[],
+        )
+        self.assertEqual(wmod.find_wechat_sni(sni_bus), "org.kde.StatusNotifierItem-30-1")
+
+        empty_sni_bus = _FakeBus(names=["org.kde.StatusNotifierItem-20-1"], id_map={"org.kde.StatusNotifierItem-20-1": "fcitx"}, menu_items=[])
+        self.assertIsNone(wmod.find_wechat_sni(empty_sni_bus))
+
+        for label, expected_id in (("_Show", 11), ("显示微信", 22), ("打开主窗口", 33)):
+            menu_bus = _FakeBus(
+                names=[],
+                id_map={},
+                menu_items=[(1, {"label": "Settings"}), (expected_id, {"label": label})],
+            )
+            self.assertEqual(wmod.find_show_item_id(menu_bus, "svc"), expected_id)
+
+        unmatched_bus = _FakeBus(names=[], id_map={}, menu_items=[(1, {"label": "Quit"})])
+        self.assertIsNone(wmod.find_show_item_id(unmatched_bus, "svc"))
+
+        # wake_wechat with item_id invokes com.canonical.dbusmenu.Event & sets DBUS fallback
+        wake_bus_menu = _FakeBus(
+            names=["org.kde.StatusNotifierItem-99-1"],
+            id_map={"org.kde.StatusNotifierItem-99-1": "wechat"},
+            menu_items=[(7, {"label": "显示"})],
+        )
+        env_no_dbus = {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
+        with (
+            mock.patch.dict(os.environ, env_no_dbus, clear=True),
+            mock.patch.object(wmod.Gio, "bus_get_sync", return_value=wake_bus_menu),
+        ):
+            self.assertTrue(wmod.wake_wechat(dry_run=False))
+            self.assertEqual(
+                os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+                f"unix:path=/run/user/{os.getuid()}/bus",
+            )
+        self.assertTrue(
+            any(
+                c[1] == "/MenuBar" and c[2] == "com.canonical.dbusmenu" and c[3] == "Event"
+                and isinstance(c[4], GLib.Variant) and c[4].unpack()[0] == 7
+                for c in wake_bus_menu.calls
+            )
+        )
+
+        # wake_wechat without item_id falls back to StatusNotifierItem.Activate
+        wake_bus_activate = _FakeBus(
+            names=["org.kde.StatusNotifierItem-99-1"],
+            id_map={"org.kde.StatusNotifierItem-99-1": "wechat"},
+            menu_items=[(1, {"label": "Quit"})],
+        )
+        with mock.patch.object(wmod.Gio, "bus_get_sync", return_value=wake_bus_activate):
+            self.assertTrue(wmod.wake_wechat(dry_run=False))
+        self.assertTrue(
+            any(
+                c[1] == "/StatusNotifierItem"
+                and c[2] == "org.kde.StatusNotifierItem"
+                and c[3] == "Activate"
+                for c in wake_bus_activate.calls
+            )
+        )
+
+        # main() --dry-run paths: WECHAT_NOT_RUNNING and DRY_RUN_OK
+        out_not_running = io.StringIO()
+        with (
+            mock.patch.object(wmod.sys, "argv", ["wechat-smart-launch", "--dry-run"]),
+            mock.patch.object(wmod, "_resolve_wechat_binary", return_value="/usr/bin/wechat"),
+            mock.patch.object(wmod, "is_wechat_running", return_value=False),
+            mock.patch.object(wmod.os, "execv") as mock_execv,
+            contextlib.redirect_stdout(out_not_running),
+        ):
+            wmod.main()
+        self.assertEqual(out_not_running.getvalue().strip(), "WECHAT_NOT_RUNNING")
+        mock_execv.assert_not_called()
+
+        out_dry_ok = io.StringIO()
+        dry_bus = _FakeBus(
+            names=["org.kde.StatusNotifierItem-55-1"],
+            id_map={"org.kde.StatusNotifierItem-55-1": "wechat"},
+            menu_items=[(12, {"label": "Show"})],
+        )
+        with (
+            mock.patch.object(wmod.sys, "argv", ["wechat-smart-launch", "--dry-run"]),
+            mock.patch.object(wmod, "_resolve_wechat_binary", return_value="/usr/bin/wechat"),
+            mock.patch.object(wmod, "is_wechat_running", return_value=True),
+            mock.patch.object(wmod.Gio, "bus_get_sync", return_value=dry_bus),
+            mock.patch.object(wmod.os, "execv") as mock_execv,
+            contextlib.redirect_stdout(out_dry_ok),
+        ):
+            wmod.main()
+        self.assertEqual(
+            out_dry_ok.getvalue().strip(),
+            "DRY_RUN_OK: service=org.kde.StatusNotifierItem-55-1 show_item_id=12",
+        )
+        self.assertFalse(any(c[3] in ("Event", "Activate") for c in dry_bus.calls))
+        mock_execv.assert_not_called()
+
+    def test_smart_shot_cli_bootstrap_and_missing_preview(self) -> None:
+        """Sandboxed unit tests for scripts/bin/smart-shot CLI without importing GTK."""
+        script_path = REPO_ROOT / "scripts" / "bin" / "smart-shot"
+        self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+
+        loader = importlib.machinery.SourceFileLoader("smart_shot_cli_under_test", str(script_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        smod = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = smod
+        loader.exec_module(smod)
+
+        expected_lib = str((REPO_ROOT / "scripts" / "lib").resolve())
+        trimmed_path = [p for p in sys.path if Path(p).resolve() != Path(expected_lib)]
+        with mock.patch.object(sys, "path", list(trimmed_path)):
+            smod._bootstrap_import_path()
+            self.assertEqual(sys.path[0], expected_lib)
+
+        with tempfile.TemporaryDirectory(prefix="smart-shot-cli-test-") as td:
+            missing_png = Path(td) / "does-not-exist.png"
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(sys.modules, {"smart_shot.overlay": None}),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = smod.main(["--preview", str(missing_png)])
+            self.assertEqual(rc, 1)
+            self.assertIn("preview image not found", err_buf.getvalue())
+            self.assertIn(str(missing_png), err_buf.getvalue())
 
 
 if __name__ == "__main__":

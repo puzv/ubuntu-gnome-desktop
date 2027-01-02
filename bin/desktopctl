@@ -2177,6 +2177,16 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _manifest_extension_count_label() -> str:
+    try:
+        exts = load_manifest().get("extensions", [])
+        if isinstance(exts, list):
+            return f"{len(exts)} extensions"
+    except Exception:
+        pass
+    return "GNOME extensions"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="desktopctl",
@@ -2260,9 +2270,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.set_defaults(func=cmd_apply)
 
     # bootstrap
+    bootstrap_help = (
+        "Full new-machine setup: APT deps, adw-gtk3, Papirus, "
+        f"{_manifest_extension_count_label()}, Windows fonts, and apply."
+    )
     p_boot = sub.add_parser(
         "bootstrap",
-        help="Full new-machine setup: APT deps, adw-gtk3, Papirus, 10 extensions, Windows fonts, and apply.",
+        help=bootstrap_help,
+        description=bootstrap_help,
     )
     p_boot.add_argument(
         "--dry-run",

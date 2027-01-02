@@ -10,6 +10,7 @@
 - **图标、光标与字体**：`Papirus-Dark` 图标 + `AnyaCursor`（32px）光标 + Windows 经典字体映射（`Microsoft YaHei UI` / `Segoe UI` / `Consolas`）。
 - **Fcitx5 丝滑输入体验**：左右 `Shift` 键直接切换中英文（写入 `[Hotkey/TriggerKeys]`），配套 `caps-direct` Lua 扩展、自定义深浅双主题（`obsidian-slate` / `porcelain-light`）及 `kimpanel@kde.org` 候选框深色液态玻璃补丁。
 - **微信智能托盘唤醒**：通过 `~/.local/bin/wechat-smart-launch` 直接经 Session D-Bus 触发系统托盘 `Show` 菜单项，秒开已最小化到托盘的微信，告别 15 秒光标转圈。
+- **Smart Screenshot 智能截图与超清标注套件（`smart-screenshot@ubuntu-gnome-desktop` + `smart-shot`）**：`Alt+A` 全局触发并支持窗口智能吸附，经由常驻 `smart-shot.service` Unix Socket 实现零动画秒开；叠加层在 `1.25×` 分数缩放下采用 GTK4 GSK 物理像素 1:1 零模糊渲染，并支持 `2×` 超清矢量标注与隐私马赛克导出。
 
 ## 目录结构
 
@@ -35,13 +36,16 @@
 │   ├── fcitx5/                     # Fcitx5 配置、caps-direct Lua 插件与主题
 │   ├── fontconfig/                 # 字体优先级与回退映射
 │   ├── gtk/                        # gtk-3.0 & gtk-4.0 settings.ini（不含 gtk-4.0/gtk.css）
-│   └── monitors/                   # monitors.xml.example（仅 --with-monitors 时部署）
+│   ├── monitors/                   # monitors.xml.example（仅 --with-monitors 时部署）
+│   └── systemd/user/               # smart-shot.service 常驻守护进程单元
 ├── dconf/
 │   └── gnome-desktop.dconf.in      # 精选 /org/gnome/ 配置模板（__HOME__ 占位符）
 ├── scripts/
-│   └── bin/                        # wechat-smart-launch 与 restore-gnome-default.sh
+│   ├── bin/                        # smart-shot、wechat-smart-launch 与 restore-gnome-default.sh
+│   └── lib/smart_shot/             # GTK4/GSK 智能截图叠加层、标注模型与 Unix Socket IPC 库
 └── tests/
-    └── test_desktopctl.py          # 沙盒与隐私/可移植性自动化测试
+    ├── test_desktopctl.py          # 沙盒与隐私/可移植性自动化测试
+    └── test_smart_shot.py          # Smart Screenshot 安全与渲染自动化测试
 ```
 
 ## 日常改动记录工作流
