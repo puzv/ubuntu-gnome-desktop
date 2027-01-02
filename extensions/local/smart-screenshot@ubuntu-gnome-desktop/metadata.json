@@ -1,0 +1,8 @@
+{
+  "uuid": "smart-screenshot@ubuntu-gnome-desktop",
+  "name": "Smart Screenshot Capture Helper",
+  "description": "Zero-flicker Wayland capture helper with window geometry snapshot for the resident SmartShot GTK4 overlay.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.smart-screenshot",
+  "version": 1
+}

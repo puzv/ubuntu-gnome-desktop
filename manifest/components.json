@@ -14,7 +14,12 @@
     "fcitx5-chinese-addons",
     "fcitx5-config-qt",
     "fcitx5-frontend-all",
-    "fcitx5-module-lua"
+    "fcitx5-module-lua",
+    "wl-clipboard",
+    "python3-pil",
+    "python3-cairo",
+    "gir1.2-gtk-4.0",
+    "gir1.2-adw-1"
   ],
   "upstream": {
     "adw_gtk3": {
@@ -87,6 +92,18 @@
       "uuid": "just-perfection-desktop@just-perfection",
       "name": "Just Perfection",
       "has_overlay": false
+    },
+    {
+      "uuid": "smart-screenshot@ubuntu-gnome-desktop",
+      "name": "Smart Screenshot Capture Helper",
+      "has_overlay": false,
+      "source": "local"
+    },
+    {
+      "uuid": "topbar-liquid-crystal@ubuntu-gnome-desktop",
+      "name": "Top-Bar Liquid Crystal & Flowing Underline",
+      "has_overlay": false,
+      "source": "local"
     }
   ],
   "windows_fonts": {

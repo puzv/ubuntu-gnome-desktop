@@ -1,0 +1,7 @@
+{
+  "uuid": "topbar-liquid-crystal@ubuntu-gnome-desktop",
+  "name": "Top-Bar Liquid Crystal & Flowing Underline",
+  "description": "3-island Blur my Shell Prism Liquid opt-in and compositor-synced pale-white flowing luminous underline for GNOME Shell 50.",
+  "shell-version": ["50"],
+  "version": 1
+}

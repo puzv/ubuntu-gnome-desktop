@@ -46,6 +46,7 @@ ALLOWED_EXTENSION_DCONF_PREFIXES: tuple[str, ...] = (
     "kimpanel",
     "ncom/github/hermes83/compiz-alike-magic-lamp-effect",
     "rounded-window-corners-reborn",
+    "smart-screenshot",
     "user-theme",
 )
 
@@ -89,12 +90,28 @@ TRACKED_FILES: tuple[FileMapping, ...] = (
         ".config/environment.d/20-cursor-theme.conf",
     ),
     FileMapping(
+        "configs/environment.d/30-wayland-apps.conf",
+        ".config/environment.d/30-wayland-apps.conf",
+    ),
+    FileMapping(
         "configs/environment.d/fcitx5.conf",
         ".config/environment.d/fcitx5.conf",
     ),
     FileMapping(
         "configs/burn-my-windows/profiles/default.conf",
         ".config/burn-my-windows/profiles/default.conf",
+    ),
+    FileMapping(
+        "configs/burn-my-windows/profiles/wechat-no-effect.conf",
+        ".config/burn-my-windows/profiles/wechat-no-effect.conf",
+    ),
+    FileMapping(
+        "configs/burn-my-windows/profiles/smart-shot-no-effect.conf",
+        ".config/burn-my-windows/profiles/smart-shot-no-effect.conf",
+    ),
+    FileMapping(
+        "configs/systemd/user/smart-shot.service",
+        ".config/systemd/user/smart-shot.service",
     ),
     FileMapping("configs/fcitx5/config", ".config/fcitx5/config"),
     FileMapping("configs/fcitx5/profile", ".config/fcitx5/profile"),
@@ -120,6 +137,10 @@ TRACKED_FILES: tuple[FileMapping, ...] = (
         ".local/share/fcitx5/lua/caps-direct/main.lua",
     ),
     FileMapping(
+        "configs/applications/chatgpt.desktop",
+        ".local/share/applications/chatgpt.desktop",
+    ),
+    FileMapping(
         "configs/applications/wechat.desktop.in",
         ".local/share/applications/wechat.desktop",
         mode="template",
@@ -129,6 +150,28 @@ TRACKED_FILES: tuple[FileMapping, ...] = (
         ".local/bin/wechat-smart-launch",
         mode="executable",
         capture=True,
+    ),
+    FileMapping(
+        "scripts/bin/smart-shot",
+        ".local/bin/smart-shot",
+        mode="executable",
+        capture=True,
+    ),
+    FileMapping(
+        "scripts/lib/smart_shot/__init__.py",
+        ".local/lib/smart_shot/__init__.py",
+    ),
+    FileMapping(
+        "scripts/lib/smart_shot/model.py",
+        ".local/lib/smart_shot/model.py",
+    ),
+    FileMapping(
+        "scripts/lib/smart_shot/ipc.py",
+        ".local/lib/smart_shot/ipc.py",
+    ),
+    FileMapping(
+        "scripts/lib/smart_shot/overlay.py",
+        ".local/lib/smart_shot/overlay.py",
     ),
     FileMapping(
         "scripts/bin/restore-gnome-default.sh",
@@ -150,6 +193,23 @@ TRACKED_DIRS: tuple[tuple[str, str], ...] = (
 
 KIMPANEL_UUID = "kimpanel@kde.org"
 KIMPANEL_OVERLAY_FILES: tuple[str, ...] = ("panel.js", "stylesheet.css")
+LOCAL_EXTENSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "smart-screenshot@ubuntu-gnome-desktop",
+        (
+            "metadata.json",
+            "extension.js",
+            "schemas/org.gnome.shell.extensions.smart-screenshot.gschema.xml",
+        ),
+    ),
+    (
+        "topbar-liquid-crystal@ubuntu-gnome-desktop",
+        (
+            "metadata.json",
+            "extension.js",
+        ),
+    ),
+)
 
 MONITORS_REPO_REL = "configs/monitors/monitors.xml.example"
 MONITORS_HOME_REL = ".config/monitors.xml"
@@ -387,8 +447,13 @@ def export_live_dconf(live_home: Path | None = None) -> str:
     append_prefixed("/org/gnome/desktop/wm/preferences/", "desktop/wm/preferences")
     # 3. [desktop/sound] (only if non-empty)
     append_prefixed("/org/gnome/desktop/sound/", "desktop/sound")
+    # 4. [settings-daemon/global-shortcuts] (only if non-empty)
+    append_prefixed(
+        "/org/gnome/settings-daemon/global-shortcuts/",
+        "settings-daemon/global-shortcuts",
+    )
 
-    # 4. [shell] with ONLY disabled-extensions and enabled-extensions
+    # 5. [shell] with ONLY disabled-extensions and enabled-extensions
     shell_raw = _dconf_dump_path("/org/gnome/shell/")
     shell_root_kv: dict[str, str] = {}
     for sec, items in parse_dconf_ini(shell_raw):
@@ -404,7 +469,7 @@ def export_live_dconf(live_home: Path | None = None) -> str:
         shell_items.append(("enabled-extensions", shell_root_kv["enabled-extensions"]))
     out_sections.append(("shell", shell_items))
 
-    # 5. Sorted extension sections under /org/gnome/shell/extensions/
+    # 6. Sorted extension sections under /org/gnome/shell/extensions/
     ext_raw = _dconf_dump_path("/org/gnome/shell/extensions/")
     ext_sections: list[tuple[str, list[tuple[str, str]]]] = []
     for sec, items in parse_dconf_ini(ext_raw):
@@ -419,6 +484,9 @@ def export_live_dconf(live_home: Path | None = None) -> str:
     ext_sections.sort(key=lambda pair: pair[0])
     for sec, items in ext_sections:
         out_sections.append((f"shell/extensions/{sec}", items))
+
+    # 7. [shell/keybindings] (only if non-empty)
+    append_prefixed("/org/gnome/shell/keybindings/", "shell/keybindings")
 
     formatted = format_dconf_ini(out_sections)
     return scrub_home_path(formatted, scrub_home, HOME_PLACEHOLDER)
@@ -584,6 +652,17 @@ def compute_all_diffs(home: Path) -> tuple[list[tuple[str, list[str]]], str | No
         if d:
             diffs.append((rel_label, d))
 
+    # 3b. Local first-party GNOME Shell extensions
+    for ext_uuid, rel_files in LOCAL_EXTENSIONS:
+        live_ext_dir = home / ".local/share/gnome-shell/extensions" / ext_uuid
+        for rel_f in rel_files:
+            repo_p = REPO_ROOT / "extensions" / "local" / ext_uuid / rel_f
+            live_p = live_ext_dir / rel_f
+            rel_label = f"extensions/local/{ext_uuid}/{rel_f}"
+            d = _compare_file_pair(repo_p, live_p, rel_label, mode="plain", home=home)
+            if d:
+                diffs.append((rel_label, d))
+
     # 4. Scoped dconf (skip when inspecting an isolated non-live --target-home)
     dconf_err: str | None = None
     is_live_home = home.resolve() == Path.home().resolve()
@@ -733,6 +812,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(
         f"  {_status_tag(wechat_bin_ok and wechat_desktop_ok)} wechat-smart-launch "
         f"(bin_exec={wechat_bin_ok}, desktop_entry={wechat_desktop_ok})"
+    )
+
+    smart_shot_bin = home / ".local/bin/smart-shot"
+    smart_shot_bin_ok = smart_shot_bin.is_file() and os.access(smart_shot_bin, os.X_OK)
+    smart_shot_unit = home / ".config/systemd/user/smart-shot.service"
+    smart_shot_unit_ok = smart_shot_unit.is_file()
+    smart_shot_active = False
+    if shutil.which("systemctl"):
+        res_ss = run_cmd(["systemctl", "--user", "is-active", "smart-shot.service"], use_dbus=True)
+        smart_shot_active = res_ss.returncode == 0 and res_ss.stdout.strip() == "active"
+    print(
+        f"  {_status_tag(smart_shot_bin_ok and smart_shot_unit_ok and smart_shot_active, warn=smart_shot_bin_ok and smart_shot_unit_ok)} "
+        f"smart-shot (bin_exec={smart_shot_bin_ok}, unit={smart_shot_unit_ok}, active={smart_shot_active})"
     )
 
     shift_ok, shift_detail = _check_fcitx5_shift_trigger(home / ".config/fcitx5/config")
@@ -890,6 +982,18 @@ def cmd_capture(args: argparse.Namespace) -> int:
         if _write_if_changed(repo_p, live_p.read_bytes(), dry_run=dry_run):
             updated.append(repo_rel)
 
+    # 3a. Local first-party GNOME Shell extensions
+    for ext_uuid, rel_files in LOCAL_EXTENSIONS:
+        live_ext = home / ".local/share/gnome-shell/extensions" / ext_uuid
+        for rel_f in rel_files:
+            live_p = live_ext / rel_f
+            repo_rel = f"extensions/local/{ext_uuid}/{rel_f}"
+            repo_p = REPO_ROOT / repo_rel
+            if not live_p.is_file():
+                continue
+            if _write_if_changed(repo_p, live_p.read_bytes(), dry_run=dry_run):
+                updated.append(repo_rel)
+
     # 3b. Keep repo-only themes/custom-overrides.css synced from embedded block
     # Prefer live dark CSS so `capture --dry-run` accurately previews pending edits
     live_dark_css = home / ".local/share/themes/Marble-Capsule-Glass-dark/gnome-shell/gnome-shell.css"
@@ -975,6 +1079,75 @@ def _atomic_write_text(path: Path, content: str) -> None:
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def _parse_env_d_file(path: Path) -> list[tuple[str, str]]:
+    """Parse KEY=VALUE pairs from a systemd environment.d file (skipping comments/blanks)."""
+    if not path.is_file():
+        return []
+    pairs: list[tuple[str, str]] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k:
+            pairs.append((k, v.strip()))
+    return pairs
+
+
+def _sync_systemd_user_env(target_home: Path) -> None:
+    """Sync cursor & Wayland environment.d changes into the live systemd/D-Bus user manager."""
+    env_dir = target_home / ".config" / "environment.d"
+    cursor_pairs = _parse_env_d_file(env_dir / "20-cursor-theme.conf")
+    wayland_pairs = _parse_env_d_file(env_dir / "30-wayland-apps.conf")
+    all_pairs = [*cursor_pairs, *wayland_pairs]
+    defined_keys = {k for k, _ in all_pairs}
+    set_args = [f"{k}={v}" for k, v in all_pairs]
+
+    if shutil.which("systemctl"):
+        r_reload = run_cmd(["systemctl", "--user", "daemon-reload"], use_dbus=True)
+        if r_reload.returncode != 0:
+            print(
+                f"[warn] systemctl --user daemon-reload returned "
+                f"{r_reload.returncode}: {r_reload.stderr.strip()}"
+            )
+        if "XCURSOR_SIZE" not in defined_keys:
+            r_unset = run_cmd(
+                ["systemctl", "--user", "unset-environment", "XCURSOR_SIZE"],
+                use_dbus=True,
+            )
+            if r_unset.returncode == 0:
+                print("[reload] Cleared XCURSOR_SIZE from systemd user environment.")
+            else:
+                print(
+                    f"[warn] systemctl --user unset-environment XCURSOR_SIZE returned "
+                    f"{r_unset.returncode}: {r_unset.stderr.strip()}"
+                )
+        if set_args:
+            r_set = run_cmd(
+                ["systemctl", "--user", "set-environment", *set_args],
+                use_dbus=True,
+            )
+            if r_set.returncode == 0:
+                print(f"[reload] Updated systemd user environment ({', '.join(k for k, _ in all_pairs)}).")
+            else:
+                print(
+                    f"[warn] systemctl --user set-environment returned "
+                    f"{r_set.returncode}: {r_set.stderr.strip()}"
+                )
+
+    if set_args and shutil.which("dbus-update-activation-environment"):
+        r_dbus = run_cmd(
+            ["dbus-update-activation-environment", "--systemd", *set_args],
+            use_dbus=True,
+        )
+        if r_dbus.returncode != 0:
+            print(
+                f"[warn] dbus-update-activation-environment returned "
+                f"{r_dbus.returncode}: {r_dbus.stderr.strip()}"
+            )
 
 
 def _backup_live_dconf(
@@ -1094,6 +1267,7 @@ def apply_desktop(
 
     # 4. Deploy Tracked Files (configs, custom-overrides.css, rendered templates, scripts/bin)
     files_changed = 0
+    env_d_changed = False
     for fm in TRACKED_FILES:
         src_p = REPO_ROOT / fm.repo_rel
         dst_p = target_home / fm.home_rel
@@ -1113,6 +1287,8 @@ def apply_desktop(
             dst_p.chmod(0o755)
         if changed:
             files_changed += 1
+            if fm.home_rel.startswith(".config/environment.d/"):
+                env_d_changed = True
             action = "[dry-run] Would write" if dry_run else "[write]"
             print(f"{action} {dst_p}")
 
@@ -1221,6 +1397,38 @@ def apply_desktop(
             "run `desktopctl bootstrap` first, then re-run `desktopctl apply`."
         )
 
+    # 7b. Deploy local first-party GNOME Shell extensions & compile schemas
+    local_ext_js_changed: list[str] = []
+    for ext_uuid, rel_files in LOCAL_EXTENSIONS:
+        dst_ext_dir = target_home / ".local" / "share" / "gnome-shell" / "extensions" / ext_uuid
+        ext_changed = 0
+        for rel_f in rel_files:
+            src_f = REPO_ROOT / "extensions" / "local" / ext_uuid / rel_f
+            dst_f = dst_ext_dir / rel_f
+            if not src_f.is_file():
+                print(f"[warn] Missing local extension file: {src_f}")
+                continue
+            if _write_if_changed(dst_f, src_f.read_bytes(), dry_run=dry_run):
+                ext_changed += 1
+                if rel_f.endswith(".js"):
+                    local_ext_js_changed.append(ext_uuid)
+                action = "[dry-run] Would install" if dry_run else "[local-ext] Installed"
+                print(f"{action} {dst_f}")
+        schemas_dir = dst_ext_dir / "schemas"
+        if schemas_dir.is_dir() and shutil.which("glib-compile-schemas"):
+            if dry_run:
+                print(f"[dry-run] Would compile GSettings schemas in {schemas_dir}")
+            else:
+                res_sc = run_cmd(["glib-compile-schemas", str(schemas_dir)])
+                if res_sc.returncode == 0:
+                    if ext_changed:
+                        print(f"[local-ext] Compiled schemas for {ext_uuid}")
+                else:
+                    print(
+                        f"[warn] glib-compile-schemas failed for {ext_uuid}: {res_sc.stderr.strip()}",
+                        file=sys.stderr,
+                    )
+
     # 8. Desktop & Font Caches (live home only)
     if not dry_run and not is_sandbox:
         apps_dir = target_home / ".local" / "share" / "applications"
@@ -1258,8 +1466,10 @@ def apply_desktop(
                     return 1
                 print("[dconf] Loaded /org/gnome/ settings.")
 
-    # 10. Live Reloads (Fcitx5 + user-theme CSS hot-reload)
+    # 10. Live Reloads (systemd/D-Bus env + Fcitx5 + user-theme CSS hot-reload)
     if should_reload:
+        _sync_systemd_user_env(target_home)
+
         # Reload Fcitx5 if running
         if shutil.which("fcitx5-remote"):
             running = subprocess.run(
@@ -1283,11 +1493,96 @@ def apply_desktop(
             if r.returncode == 0:
                 print(f"[reload] Hot-reloaded GNOME Shell user-theme CSS -> {theme_name}")
 
-    if kimpanel_js_changed:
+            # Hot-reload Burn-My-Windows profiles (changed::active-profile triggers _loadProfiles())
+            bmw_profiles_dir = target_home / ".config" / "burn-my-windows" / "profiles"
+            if bmw_profiles_dir.is_dir():
+                bmw_key = "/org/gnome/shell/extensions/burn-my-windows/active-profile"
+                bmw_read = run_cmd(["dconf", "read", bmw_key], use_dbus=True)
+                bmw_profile = bmw_read.stdout.strip() if bmw_read.returncode == 0 else ""
+                if not bmw_profile or bmw_profile == "''":
+                    default_bmw_path = bmw_profiles_dir / "default.conf"
+                    if default_bmw_path.is_file():
+                        escaped_bmw = str(default_bmw_path).replace("\\", "\\\\").replace("'", "\\'")
+                        bmw_profile = f"'{escaped_bmw}'"
+                    else:
+                        bmw_profile = ""
+                if bmw_profile:
+                    r_bmw_clear = run_cmd(["dconf", "write", bmw_key, "''"], use_dbus=True)
+                    r_bmw = run_cmd(["dconf", "write", bmw_key, bmw_profile], use_dbus=True)
+                    if r_bmw_clear.returncode == 0 and r_bmw.returncode == 0:
+                        print("[reload] Hot-reloaded Burn-My-Windows profiles.")
+                    else:
+                        err_msg = r_bmw.stderr.strip() or r_bmw_clear.stderr.strip()
+                        print(
+                            f"[warn] Burn-My-Windows profile hot-reload failed "
+                            f"(clear={r_bmw_clear.returncode}, restore={r_bmw.returncode}): {err_msg}"
+                        )
+
+            # Live-rebind GNOME GlobalShortcuts so already-running apps see updated bindings
+            if shutil.which("gdbus"):
+                try:
+                    gs_raw = _dconf_dump_path("/org/gnome/settings-daemon/global-shortcuts/")
+                except RuntimeError as exc:
+                    print(f"[warn] Could not read GlobalShortcuts dconf for rebind: {exc}")
+                    gs_raw = ""
+                for sec, items in parse_dconf_ini(gs_raw):
+                    if sec == "/" or "/" in sec:
+                        continue
+                    for k, v in items:
+                        if k == "shortcuts" and v:
+                            r_gs = run_cmd(
+                                [
+                                    "gdbus",
+                                    "call",
+                                    "--session",
+                                    "--dest",
+                                    "org.freedesktop.impl.portal.desktop.gnome",
+                                    "--object-path",
+                                    "/org/gnome/globalshortcuts",
+                                    "--method",
+                                    "org.gnome.GlobalShortcutsRebind.RebindShortcuts",
+                                    sec,
+                                    v,
+                                ],
+                                use_dbus=True,
+                            )
+                            if r_gs.returncode == 0:
+                                print(f"[reload] Rebound GNOME GlobalShortcuts for {sec}.")
+                            else:
+                                print(
+                                    f"[warn] GlobalShortcuts rebind for {sec} returned "
+                                    f"{r_gs.returncode}: {r_gs.stderr.strip()}"
+                                )
+
+        # Enable and restart resident SmartShot systemd user daemon
+        smart_shot_unit_dst = target_home / ".config" / "systemd" / "user" / "smart-shot.service"
+        if shutil.which("systemctl") and smart_shot_unit_dst.is_file():
+            run_cmd(["systemctl", "--user", "daemon-reload"], use_dbus=True)
+            run_cmd(["systemctl", "--user", "enable", "smart-shot.service"], use_dbus=True)
+            r_ss = run_cmd(["systemctl", "--user", "restart", "smart-shot.service"], use_dbus=True)
+            if r_ss.returncode == 0:
+                print("[reload] Enabled and restarted smart-shot.service.")
+            else:
+                print(
+                    f"[warn] smart-shot.service restart returned {r_ss.returncode}: "
+                    f"{r_ss.stderr.strip()}"
+                )
+
+    if kimpanel_js_changed or local_ext_js_changed:
+        changed_list = (["kimpanel@kde.org"] if kimpanel_js_changed else []) + sorted(
+            set(local_ext_js_changed)
+        )
         print(
-            "\n[NOTE] kimpanel@kde.org/panel.js changed. GNOME Shell on Wayland caches "
-            "extension JS modules for the lifetime of the session — log out and log "
-            "back in once for the panel.js update to take effect."
+            f"\n[NOTE] GNOME Shell extension JS changed ({', '.join(changed_list)}). "
+            "GNOME Shell on Wayland discovers/loads extension JS modules once per session — "
+            "log out and log back in once for the update to take effect."
+        )
+
+    if env_d_changed:
+        print(
+            "\n[NOTE] ~/.config/environment.d/ changed. Live systemd/D-Bus user env was "
+            "synced (if reload enabled), but GNOME Shell and already-running apps need "
+            "one full logout/login (or reboot) to fully pick up the updated environment."
         )
 
     print("\nApply completed successfully.")
@@ -1499,6 +1794,9 @@ def _install_extensions(
 
     for ext in manifest.get("extensions", []):
         uuid = ext["uuid"]
+        if ext.get("source") == "local" or (REPO_ROOT / "extensions" / "local" / uuid).is_dir():
+            print(f"  [local] {uuid} (deployed by `desktopctl apply`).")
+            continue
         dst_dir = user_ext_dir / uuid
         if not force and dst_dir.is_dir():
             print(f"  [skip] {uuid} already installed.")
@@ -1964,7 +2262,7 @@ def build_parser() -> argparse.ArgumentParser:
     # bootstrap
     p_boot = sub.add_parser(
         "bootstrap",
-        help="Full new-machine setup: APT deps, adw-gtk3, Papirus, 9 extensions, Windows fonts, and apply.",
+        help="Full new-machine setup: APT deps, adw-gtk3, Papirus, 10 extensions, Windows fonts, and apply.",
     )
     p_boot.add_argument(
         "--dry-run",

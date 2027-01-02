@@ -6,6 +6,7 @@ Strictly sandboxed: never mutates live $HOME or live dconf.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -20,6 +21,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DESKTOPCTL = REPO_ROOT / "bin" / "desktopctl"
@@ -33,6 +35,8 @@ EXPECTED_EXTENSION_UUIDS = {
     "kimpanel@kde.org",
     "monitor@astraext.github.io",
     "rounded-window-corners@fxgn",
+    "smart-screenshot@ubuntu-gnome-desktop",
+    "topbar-liquid-crystal@ubuntu-gnome-desktop",
     "user-theme@gnome-shell-extensions.gcampax.github.com",
 }
 
@@ -258,8 +262,22 @@ class DesktopCtlTest(unittest.TestCase):
                 ".config/fontconfig/fonts.conf",
                 ".config/environment.d/999-dev-path.conf",
                 ".config/environment.d/20-cursor-theme.conf",
+                ".config/environment.d/30-wayland-apps.conf",
                 ".config/environment.d/fcitx5.conf",
+                ".local/share/applications/chatgpt.desktop",
                 ".config/burn-my-windows/profiles/default.conf",
+                ".config/burn-my-windows/profiles/wechat-no-effect.conf",
+                ".config/burn-my-windows/profiles/smart-shot-no-effect.conf",
+                ".config/systemd/user/smart-shot.service",
+                ".local/lib/smart_shot/__init__.py",
+                ".local/lib/smart_shot/model.py",
+                ".local/lib/smart_shot/ipc.py",
+                ".local/lib/smart_shot/overlay.py",
+                ".local/share/gnome-shell/extensions/smart-screenshot@ubuntu-gnome-desktop/metadata.json",
+                ".local/share/gnome-shell/extensions/smart-screenshot@ubuntu-gnome-desktop/extension.js",
+                ".local/share/gnome-shell/extensions/smart-screenshot@ubuntu-gnome-desktop/schemas/org.gnome.shell.extensions.smart-screenshot.gschema.xml",
+                ".local/share/gnome-shell/extensions/topbar-liquid-crystal@ubuntu-gnome-desktop/metadata.json",
+                ".local/share/gnome-shell/extensions/topbar-liquid-crystal@ubuntu-gnome-desktop/extension.js",
                 ".config/fcitx5/config",
                 ".config/fcitx5/profile",
                 ".config/fcitx5/conf/classicui.conf",
@@ -296,8 +314,18 @@ class DesktopCtlTest(unittest.TestCase):
             self.assertNotIn("__HOME__", wd_text)
             self.assertIn(f"{sandbox}/.local/bin/wechat-smart-launch", wd_text)
 
+            # Deployed chatgpt.desktop Wayland override
+            chatgpt_desktop = sandbox / ".local/share/applications/chatgpt.desktop"
+            self.assertTrue(chatgpt_desktop.is_file())
+            cg_text = chatgpt_desktop.read_text(encoding="utf-8")
+            self.assertIn("TryExec=chatgpt", cg_text)
+            self.assertIn(
+                "Exec=chatgpt --ozone-platform=wayland --enable-wayland-ime %U",
+                cg_text,
+            )
+
             # Executable scripts
-            for script_name in ("wechat-smart-launch", "restore-gnome-default.sh"):
+            for script_name in ("wechat-smart-launch", "smart-shot", "restore-gnome-default.sh"):
                 sp = sandbox / ".local" / "bin" / script_name
                 self.assertTrue(sp.is_file(), f"Missing deployed script: {sp}")
                 self.assertTrue(os.access(sp, os.X_OK), f"Script not executable: {sp}")
@@ -384,6 +412,7 @@ class DesktopCtlTest(unittest.TestCase):
 
         for section in (
             "[desktop/interface]",
+            "[settings-daemon/global-shortcuts/wechat]",
             "[shell]",
             "[shell/extensions/blur-my-shell]",
             "[shell/extensions/dash-to-dock]",
@@ -391,10 +420,436 @@ class DesktopCtlTest(unittest.TestCase):
         ):
             self.assertIn(section, raw, f"Missing required dconf section: {section}")
 
+        # SmartShot owns <Alt>a; stock GNOME Print must not conflict and WeChat must be unbound
+        self.assertIn("'smart-screenshot@ubuntu-gnome-desktop'", raw)
+        self.assertIn("'io.github.ubuntu_gnome_desktop.SmartShot'", raw)
+        self.assertNotIn("show-screenshot-ui=['<Alt>a'", raw)
+        mod = load_desktopctl_module()
+        parsed_dconf = dict(mod.parse_dconf_ini(raw))
+        wechat_gs = dict(parsed_dconf.get("settings-daemon/global-shortcuts/wechat", []))
+        self.assertIn("shortcuts", wechat_gs)
+        self.assertNotIn("'shortcuts':", wechat_gs["shortcuts"])
+
         synthetic_home = os.path.join(os.sep, "home", "alice")
         rendered = raw.replace("__HOME__", synthetic_home)
         self.assertNotIn("__HOME__", rendered)
         self.assertIn(synthetic_home, rendered)
+
+    def test_dash_to_dock_hover_reveal_config(self) -> None:
+        mod = load_desktopctl_module()
+        tmpl_path = REPO_ROOT / "dconf" / "gnome-desktop.dconf.in"
+        sections = dict(mod.parse_dconf_ini(tmpl_path.read_text(encoding="utf-8")))
+        self.assertIn("shell/extensions/dash-to-dock", sections)
+        dock = dict(sections["shell/extensions/dash-to-dock"])
+
+        self.assertEqual(dock.get("dock-position"), "'BOTTOM'")
+        self.assertEqual(dock.get("dock-fixed"), "false")
+        self.assertEqual(dock.get("intellihide"), "true")
+        self.assertEqual(dock.get("intellihide-mode"), "'MAXIMIZED_WINDOWS'")
+        self.assertEqual(dock.get("autohide"), "true")
+        self.assertEqual(dock.get("autohide-in-fullscreen"), "true")
+        # Keep native Meta.Barrier enabled with zero threshold; require-pressure-to-show=false
+        # falls back to GNOME Shell PointerWatcher, which stalls when CoreIdleMonitor is inhibited.
+        self.assertEqual(dock.get("require-pressure-to-show"), "true")
+        self.assertLessEqual(float(dock["pressure-threshold"]), 5.0)
+        self.assertGreaterEqual(float(dock["pressure-threshold"]), 0.0)
+
+        anim_time = float(dock["animation-time"])
+        hide_delay = float(dock["hide-delay"])
+        self.assertGreaterEqual(anim_time, 0.25)
+        self.assertLessEqual(anim_time, 0.4)
+        self.assertGreater(hide_delay, 0.0)
+        self.assertLessEqual(hide_delay, 0.4)
+
+    def test_liquid_glass_pipelines_and_theme_overrides_sync(self) -> None:
+        mod = load_desktopctl_module()
+        tmpl_path = REPO_ROOT / "dconf" / "gnome-desktop.dconf.in"
+        raw = tmpl_path.read_text(encoding="utf-8")
+        self.assertEqual(mod.format_dconf_ini(mod.parse_dconf_ini(raw)), raw)
+
+        sections = dict(mod.parse_dconf_ini(raw))
+        self.assertIn("shell/extensions/blur-my-shell/popup", sections)
+        popup = dict(sections["shell/extensions/blur-my-shell/popup"])
+        self.assertEqual(popup.get("show-border"), "false")
+        self.assertEqual(popup.get("style-popup"), "1")
+
+        self.assertIn("shell/extensions/blur-my-shell/dash-to-dock", sections)
+        bms_dock = dict(sections["shell/extensions/blur-my-shell/dash-to-dock"])
+        self.assertEqual(bms_dock.get("style-dash-to-dock"), "1")
+
+        self.assertIn("shell", sections)
+        shell_cfg = dict(sections["shell"])
+        self.assertIn("enabled-extensions", shell_cfg)
+        self.assertIn(
+            "'topbar-liquid-crystal@ubuntu-gnome-desktop'",
+            shell_cfg["enabled-extensions"],
+        )
+
+        tlc_dir = (
+            REPO_ROOT / "extensions" / "local" / "topbar-liquid-crystal@ubuntu-gnome-desktop"
+        )
+        tlc_meta_path = tlc_dir / "metadata.json"
+        tlc_ext_path = tlc_dir / "extension.js"
+        self.assertTrue(tlc_meta_path.is_file(), f"Missing {tlc_meta_path}")
+        self.assertTrue(tlc_ext_path.is_file(), f"Missing {tlc_ext_path}")
+
+        tlc_meta = json.loads(tlc_meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(tlc_meta.get("uuid"), "topbar-liquid-crystal@ubuntu-gnome-desktop")
+        self.assertIn("50", tlc_meta.get("shell-version", []))
+
+        tlc_js = tlc_ext_path.read_text(encoding="utf-8")
+        self.assertRegex(
+            tlc_js,
+            r"\bexport\s+default\s+class\b[^{]*\bextends\s+Extension\b",
+            "topbar-liquid-crystal extension.js must export a default Extension subclass",
+        )
+        for token in (
+            "bms-popup-blur-target",
+            "bms-redraw-blur-instant",
+            "topbar-flow-ready",
+            "topbar-island-empty",
+            "popup?.enabled",
+            "instanceof St.Bin",
+            "this.connect('destroy'",
+        ):
+            self.assertIn(
+                token,
+                tlc_js,
+                f"Missing expected token {token!r} in {tlc_ext_path}",
+            )
+        self.assertNotIn(
+            "#38bdf8",
+            tlc_js.lower(),
+            "Blue underline color #38bdf8 must not appear in topbar-liquid-crystal extension.js",
+        )
+        self.assertIsNone(
+            re.search(r"\b56\s*,\s*189\s*,\s*248\b", tlc_js),
+            "Blue underline RGB (56, 189, 248) must not appear in topbar-liquid-crystal extension.js",
+        )
+
+        marker = "/* === Custom Capsule Top Bar & Liquid Glass Popups === */"
+        overrides_path = REPO_ROOT / "themes" / "custom-overrides.css"
+        dark_css_path = (
+            REPO_ROOT / "themes" / "Marble-Capsule-Glass-dark" / "gnome-shell" / "gnome-shell.css"
+        )
+        kimpanel_css_path = (
+            REPO_ROOT / "extensions" / "overlays" / "kimpanel@kde.org" / "stylesheet.css"
+        )
+
+        overrides_text = overrides_path.read_text(encoding="utf-8")
+        self.assertTrue(
+            overrides_text.startswith(marker),
+            f"{overrides_path} must start with {marker!r}",
+        )
+        dark_css_text = dark_css_path.read_text(encoding="utf-8")
+        self.assertIn(marker, dark_css_text, f"Missing custom overrides marker in {dark_css_path}")
+        embedded_tail = dark_css_text[dark_css_text.index(marker) :]
+        self.assertEqual(
+            overrides_text.rstrip("\n") + "\n",
+            embedded_tail.rstrip("\n") + "\n",
+            "themes/custom-overrides.css drifted from embedded tail of Marble-Capsule-Glass-dark gnome-shell.css",
+        )
+
+        unsupported_st_css = (":not(", "var(--", "backdrop-filter")
+        kimpanel_css_text = kimpanel_css_path.read_text(encoding="utf-8")
+        for css_path, css_text in (
+            (overrides_path, overrides_text),
+            (kimpanel_css_path, kimpanel_css_text),
+        ):
+            for construct in unsupported_st_css:
+                self.assertNotIn(
+                    construct,
+                    css_text,
+                    f"Unsupported GNOME Shell St CSS construct {construct!r} found in {css_path}",
+                )
+
+        # GNOME Shell St CSS only supports a single box-shadow per declaration
+        for css_path, css_text in (
+            (overrides_path, overrides_text),
+            (dark_css_path, dark_css_text),
+            (kimpanel_css_path, kimpanel_css_text),
+        ):
+            for m in re.finditer(r"box-shadow\s*:([^;]+);", css_text):
+                stripped_val = re.sub(r"rgba?\([^)]*\)", "", m.group(1))
+                self.assertNotIn(
+                    ",",
+                    stripped_val,
+                    f"Comma-separated multi-shadow unsupported by St CSS in {css_path}: {m.group(0)}",
+                )
+
+        # Verify 3-island top-bar CSS structure, flow-ready suppression, no nested hover bg, and privacy pills
+        css_no_comments = re.sub(r"/\*.*?\*/", "", overrides_text, flags=re.S)
+        css_rules: list[tuple[list[str], str]] = []
+        for rule_match in re.finditer(r"([^{}]+)\{([^{}]+)\}", css_no_comments):
+            selectors = [
+                re.sub(r"\s+", " ", sel.strip())
+                for sel in rule_match.group(1).split(",")
+                if sel.strip()
+            ]
+            css_rules.append((selectors, rule_match.group(2)))
+
+        island_bodies = [
+            body
+            for sels, body in css_rules
+            if set(sels) == {"#panelLeft", "#panelCenter", "#panelRight"}
+        ]
+        self.assertTrue(
+            island_bodies,
+            "Missing 3-island #panelLeft, #panelCenter, #panelRight rule in themes/custom-overrides.css",
+        )
+        bg_match = re.search(r"background-color\s*:([^;]+);", island_bodies[0])
+        self.assertIsNotNone(bg_match, "Missing fallback background-color on 3-island capsule rule")
+        self.assertNotIn(
+            "!important",
+            bg_match.group(1),
+            "3-island fallback background-color must omit !important so Blur my Shell Prism Liquid overrides it",
+        )
+
+        empty_island_selectors = {
+            "#panel.unlock-screen #panelLeft",
+            "#panel.unlock-screen #panelCenter",
+            "#panel.login-screen #panelLeft",
+            "#panelLeft.topbar-island-empty",
+            "#panelCenter.topbar-island-empty",
+            "#panelRight.topbar-island-empty",
+        }
+        empty_island_bodies = [
+            body
+            for sels, body in css_rules
+            if empty_island_selectors.issubset(set(sels))
+        ]
+        self.assertTrue(
+            empty_island_bodies,
+            "Missing empty/lock-screen island collapse rule in themes/custom-overrides.css",
+        )
+        self.assertRegex(
+            empty_island_bodies[0],
+            r"padding\s*:\s*0\s*!important\s*;",
+            "Empty/lock-screen island collapse rule must zero out padding",
+        )
+
+        flow_ready_bodies = [
+            body
+            for sels, body in css_rules
+            if any(sel.startswith("#panel.topbar-flow-ready ") for sel in sels)
+        ]
+        self.assertTrue(
+            flow_ready_bodies,
+            "Missing #panel.topbar-flow-ready rule to suppress static underline",
+        )
+        self.assertTrue(
+            any(re.search(r"box-shadow\s*:\s*none\s*!important\s*;", b) for b in flow_ready_bodies),
+            "#panel.topbar-flow-ready rule must suppress static box-shadow underline",
+        )
+
+        right_hover_bodies = [
+            body
+            for sels, body in css_rules
+            if "#panelRight .panel-button:hover" in sels
+        ]
+        self.assertTrue(
+            right_hover_bodies,
+            "Missing #panelRight .panel-button:hover rule in themes/custom-overrides.css",
+        )
+        for body in right_hover_bodies:
+            m_bg = re.search(r"background-color\s*:([^;]+);", body)
+            if m_bg is not None:
+                self.assertRegex(
+                    m_bg.group(1).strip(),
+                    r"^transparent\s*!important$",
+                    "#panelRight .panel-button:hover must keep background-color transparent !important",
+                )
+        self.assertTrue(
+            any(
+                re.search(r"background-color\s*:\s*transparent\s*!important\s*;", b)
+                for b in right_hover_bodies
+            ),
+            "#panelRight .panel-button:hover must explicitly clear nested hover background",
+        )
+
+        for pill_cls in (".screen-sharing-indicator", ".screen-recording-indicator"):
+            pill_bodies = [
+                body
+                for sels, body in css_rules
+                if any(sel.endswith(pill_cls) for sel in sels)
+            ]
+            self.assertTrue(
+                pill_bodies,
+                f"Missing preserved privacy warning pill rule for {pill_cls}",
+            )
+            self.assertTrue(
+                any(re.search(r"background-color\s*:\s*rgba\([^)]+\)\s*!important\s*;", b) for b in pill_bodies),
+                f"Privacy warning pill {pill_cls} must keep explicit warning background-color",
+            )
+
+        try:
+            import gi
+
+            gi.require_version("GLib", "2.0")
+            from gi.repository import GLib
+        except (ImportError, ValueError):
+            self.skipTest("PyGObject GLib unavailable for Blur my Shell pipeline verification")
+
+        self.assertIn("shell/extensions/blur-my-shell", sections)
+        bms = dict(sections["shell/extensions/blur-my-shell"])
+        self.assertIn("pipelines", bms)
+        variant = GLib.Variant.parse(
+            GLib.VariantType.new("a{sa{sv}}"), bms["pipelines"], None, None
+        )
+        self.assertEqual(variant.print_(False), bms["pipelines"])
+        pipelines = variant.unpack()
+
+        self.assertIn("pipeline_liquid_glass_menu", pipelines)
+        menu_effects = pipelines["pipeline_liquid_glass_menu"]["effects"]
+        menu_types = [eff["type"] for eff in menu_effects]
+        self.assertEqual(menu_types, ["adaptive_brightness", "luminosity", "refraction"])
+        self.assertNotIn("noise", menu_types)
+
+        menu_adapt = menu_effects[0]["params"]
+        self.assertIs(menu_adapt["auto"], False)
+        self.assertIs(type(menu_adapt["mode"]), int)
+        self.assertEqual(menu_adapt["mode"], 1)
+        self.assertEqual(menu_adapt["min_brightness"], 0.0)
+
+        menu_refr = menu_effects[2]["params"]
+        self.assertEqual(menu_refr["edge_shadow"], 0.0)
+        self.assertGreater(menu_refr["refraction_style"], 0.5)
+        self.assertEqual(menu_refr["fresnel_angle"], -45.0)
+
+        self.assertIn("pipeline_liquid_glass_dock", pipelines)
+        dock_effects = pipelines["pipeline_liquid_glass_dock"]["effects"]
+        dock_types = [eff["type"] for eff in dock_effects]
+        self.assertEqual(dock_types, ["luminosity", "refraction"])
+        self.assertNotIn("noise", dock_types)
+
+        dock_refr = dock_effects[1]["params"]
+        self.assertGreater(dock_refr["reach"], 24.0)
+        self.assertEqual(dock_refr["edge_shadow"], 0.0)
+        self.assertGreater(dock_refr["refraction_style"], 0.5)
+        self.assertEqual(dock_refr["fresnel_angle"], -45.0)
+
+    def test_wayland_cursor_and_apps_config(self) -> None:
+        mod = load_desktopctl_module()
+        cursor_pairs = mod._parse_env_d_file(
+            REPO_ROOT / "configs" / "environment.d" / "20-cursor-theme.conf"
+        )
+        cursor_dict = dict(cursor_pairs)
+        self.assertEqual(cursor_dict.get("XCURSOR_THEME"), "AnyaCursor")
+        self.assertNotIn(
+            "XCURSOR_SIZE",
+            cursor_dict,
+            "20-cursor-theme.conf must not hardcode XCURSOR_SIZE (breaks XWayland 2x cursor scaling)",
+        )
+
+        wayland_pairs = mod._parse_env_d_file(
+            REPO_ROOT / "configs" / "environment.d" / "30-wayland-apps.conf"
+        )
+        wayland_dict = dict(wayland_pairs)
+        self.assertEqual(wayland_dict.get("ELECTRON_OZONE_PLATFORM_HINT"), "auto")
+        self.assertEqual(wayland_dict.get("MOZ_ENABLE_WAYLAND"), "1")
+
+        chatgpt_path = REPO_ROOT / "configs" / "applications" / "chatgpt.desktop"
+        chatgpt_desktop = chatgpt_path.read_text(encoding="utf-8")
+        self.assertIn("TryExec=chatgpt", chatgpt_desktop)
+        self.assertIn(
+            "Exec=chatgpt --ozone-platform=wayland --enable-wayland-ime %U",
+            chatgpt_desktop,
+        )
+
+        # If upstream system chatgpt.desktop is installed, verify non-Exec metadata hasn't drifted
+        upstream_chatgpt = Path("/usr/share/applications/chatgpt.desktop")
+        if upstream_chatgpt.is_file():
+            def _parse_desktop(text: str) -> dict[str, str]:
+                out: dict[str, str] = {}
+                for ln in text.splitlines():
+                    ln = ln.strip()
+                    if not ln or ln.startswith("#") or ln.startswith("[") or "=" not in ln:
+                        continue
+                    k, v = ln.split("=", 1)
+                    out[k.strip()] = v.strip()
+                return out
+
+            repo_meta = _parse_desktop(chatgpt_desktop)
+            sys_meta = _parse_desktop(upstream_chatgpt.read_text(encoding="utf-8"))
+            for key in ("Name", "Icon", "Type", "MimeType"):
+                self.assertEqual(
+                    repo_meta.get(key),
+                    sys_meta.get(key),
+                    f"chatgpt.desktop key {key!r} drifted from {upstream_chatgpt}",
+                )
+
+    def test_systemd_user_env_sync_and_sandbox_isolation(self) -> None:
+        mod = load_desktopctl_module()
+        with tempfile.TemporaryDirectory(prefix="desktopctl-envsync-") as td:
+            sandbox = Path(td).resolve()
+
+            # 1. Sandbox apply and dry-run must NEVER invoke systemctl / dbus-update-activation-environment
+            recorded_sandbox_cmds: list[list[str]] = []
+            orig_run_cmd = mod.run_cmd
+
+            def spy_run_cmd(cmd: list[str], *args, **kwargs):
+                recorded_sandbox_cmds.append(list(cmd))
+                return orig_run_cmd(cmd, *args, **kwargs)
+
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(mod, "run_cmd", side_effect=spy_run_cmd),
+            ):
+                rc1 = mod.apply_desktop(
+                    target_home=sandbox,
+                    is_sandbox=True,
+                    dry_run=False,
+                    with_monitors=False,
+                    no_dconf=True,
+                    force_dconf=False,
+                    no_reload=False,
+                )
+                rc2 = mod.apply_desktop(
+                    target_home=sandbox,
+                    is_sandbox=False,
+                    dry_run=True,
+                    with_monitors=False,
+                    no_dconf=True,
+                    force_dconf=False,
+                    no_reload=False,
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            forbidden_bins = {"systemctl", "dbus-update-activation-environment"}
+            leaked = [c for c in recorded_sandbox_cmds if c and c[0] in forbidden_bins]
+            self.assertEqual(leaked, [], f"Sandbox/dry-run leaked live env commands: {leaked}")
+
+            # 2. Live _sync_systemd_user_env clears XCURSOR_SIZE and sets tracked cursor/Wayland env vars
+            live_cmds: list[list[str]] = []
+            fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+            def mock_live_run(cmd: list[str], *args, **kwargs):
+                live_cmds.append(list(cmd))
+                return fake_ok
+
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+                mock.patch.object(mod, "run_cmd", side_effect=mock_live_run),
+            ):
+                mod._sync_systemd_user_env(sandbox)
+
+            self.assertIn(["systemctl", "--user", "daemon-reload"], live_cmds)
+            self.assertIn(["systemctl", "--user", "unset-environment", "XCURSOR_SIZE"], live_cmds)
+            self.assertLess(
+                live_cmds.index(["systemctl", "--user", "daemon-reload"]),
+                live_cmds.index(["systemctl", "--user", "unset-environment", "XCURSOR_SIZE"]),
+            )
+            expected_vars = [
+                "XCURSOR_THEME=AnyaCursor",
+                "ELECTRON_OZONE_PLATFORM_HINT=auto",
+                "MOZ_ENABLE_WAYLAND=1",
+            ]
+            self.assertIn(["systemctl", "--user", "set-environment", *expected_vars], live_cmds)
+            self.assertIn(
+                ["dbus-update-activation-environment", "--systemd", *expected_vars],
+                live_cmds,
+            )
 
     def test_dry_run_leaves_sandbox_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory(prefix="desktopctl-dryrun-") as td:
@@ -445,6 +900,83 @@ class DesktopCtlTest(unittest.TestCase):
             with tarfile.open(bad_tar, "r:gz") as tf:
                 with self.assertRaises(ValueError):
                     mod.validate_tar_members(tf, td_path / "out")
+
+    def test_burn_my_windows_wechat_no_effect_profile(self) -> None:
+        mod = load_desktopctl_module()
+        tracked_repo_rels = {fm.repo_rel for fm in mod.TRACKED_FILES}
+        profiles_to_check = (
+            ("wechat-no-effect.conf", {"wechat", "wechatappex"}),
+            ("smart-shot-no-effect.conf", {"io.github.ubuntu_gnome_desktop.smartshot", "smart-shot"}),
+        )
+        for fname, expected_apps in profiles_to_check:
+            profile_path = REPO_ROOT / "configs" / "burn-my-windows" / "profiles" / fname
+            self.assertTrue(profile_path.is_file(), f"Missing {profile_path}")
+            self.assertIn(f"configs/burn-my-windows/profiles/{fname}", tracked_repo_rels)
+
+            raw = profile_path.read_text(encoding="utf-8")
+            self.assertIn("[burn-my-windows-profile]", raw)
+            self.assertNotIn("-enable-effect=true", raw)
+
+            try:
+                import gi
+
+                gi.require_version("GLib", "2.0")
+                gi.require_version("Gio", "2.0")
+                from gi.repository import GLib, Gio
+            except (ImportError, ValueError):
+                self.assertIn("profile-high-priority=true", raw)
+                self.assertIn("fire-enable-effect=false", raw)
+                continue
+
+            kf = GLib.KeyFile()
+            kf.load_from_data(raw, len(raw.encode("utf-8")), GLib.KeyFileFlags.NONE)
+            self.assertTrue(kf.has_group("burn-my-windows-profile"))
+
+            app_val = GLib.Variant.parse(
+                None, kf.get_value("burn-my-windows-profile", "profile-app"), None, None
+            ).unpack()
+            apps = {item.strip().lower() for item in app_val.split("|")}
+            for expected_app in expected_apps:
+                self.assertIn(expected_app, apps)
+
+            prio_val = GLib.Variant.parse(
+                None,
+                kf.get_value("burn-my-windows-profile", "profile-high-priority"),
+                None,
+                None,
+            ).unpack()
+            self.assertTrue(prio_val)
+
+            fire_val = GLib.Variant.parse(
+                None,
+                kf.get_value("burn-my-windows-profile", "fire-enable-effect"),
+                None,
+                None,
+            ).unpack()
+            self.assertFalse(fire_val)
+
+            schema_dir = (
+                Path.home()
+                / ".local/share/gnome-shell/extensions/burn-my-windows@schneegans.github.com/schemas"
+            )
+            if schema_dir.is_dir():
+                src = Gio.SettingsSchemaSource.new_from_directory(
+                    str(schema_dir), Gio.SettingsSchemaSource.get_default(), False
+                )
+                schema = src.lookup("org.gnome.shell.extensions.burn-my-windows-profile", True)
+                if schema is not None:
+                    backend = Gio.keyfile_settings_backend_new(
+                        str(profile_path), "/org/gnome/shell/extensions/", None
+                    )
+                    settings = Gio.Settings.new_full(schema, backend, None)
+                    enabled = [
+                        k
+                        for k in schema.list_keys()
+                        if k.endswith("-enable-effect") and settings.get_boolean(k)
+                    ]
+                    self.assertEqual(
+                        enabled, [], f"Expected zero effects enabled in {fname}, got: {enabled}"
+                    )
 
     def test_rollback_resets_added_keys(self) -> None:
         if not shutil.which("dbus-run-session") or not shutil.which("dconf"):

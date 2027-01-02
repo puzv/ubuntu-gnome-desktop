@@ -4,98 +4,219 @@
   box-shadow: none !important;
   height: 36px !important;
 }
-/* Modern flat matte capsules for Left (Workspaces) and Center (Clock) */
-#panelLeft .panel-button,
-#panelCenter .panel-button .clock {
+/* 3-Island Capsules (unblurred smoked dark fallback without !important; BMS weight-9 Prism Liquid overrides when active) */
+#panelLeft,
+#panelCenter,
+#panelRight {
   border-radius: 999px !important;
+  background-color: rgba(14, 18, 28, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.18);
+}
+#panelLeft {
+  margin: 3px 0 3px 6px !important;
+  padding: 0 4px !important;
+}
+#panelCenter {
   margin: 3px 6px !important;
-  background-color: #20232b !important;
-  border: none !important;
-  box-shadow: none !important;
+  padding: 0 4px !important;
 }
-#panelLeft .panel-button:hover,
-#panelLeft .panel-button:active,
-#panelLeft .panel-button:checked,
-#panelCenter .panel-button:hover .clock,
-#panelCenter .panel-button:active .clock,
-#panelCenter .panel-button:checked .clock {
-  background-color: #2d313d !important;
-  border: none !important;
-  box-shadow: none !important;
+#panelRight {
+  margin: 3px 6px 3px 0 !important;
+  padding: 0 6px !important;
 }
-/* Prevent double pill border around clock wrapper */
-#panelCenter .panel-button.clock-display,
-#panelCenter .panel-button.clock-display:hover,
-#panelCenter .panel-button.clock-display:active,
-#panelCenter .panel-button.clock-display:checked {
+/* Collapse empty islands on lock/login screen or when all indicators in an island are hidden */
+#panel.unlock-screen #panelLeft,
+#panel.unlock-screen #panelCenter,
+#panel.login-screen #panelLeft,
+#panelLeft.topbar-island-empty,
+#panelCenter.topbar-island-empty,
+#panelRight.topbar-island-empty {
   background-color: transparent !important;
   border: none !important;
   box-shadow: none !important;
+  padding: 0 !important;
   margin: 0 !important;
 }
-/* Unified single modern flat matte capsule for all right-side status indicators */
-#panelRight {
-  background-color: #20232b !important;
-  border-radius: 999px !important;
-  margin: 3px 6px 3px 0 !important;
-  padding: 0 6px !important;
-  border: none !important;
-  box-shadow: none !important;
-}
+/* Reset inner panel buttons and clock to prevent nested capsules and gray boxes */
+#panelLeft .panel-button,
+#panelCenter .panel-button,
+#panelCenter .panel-button.clock-display,
+#panelCenter .panel-button .clock,
 #panelRight .panel-button {
   background-color: transparent !important;
   border: none !important;
+  border-color: transparent !important;
   box-shadow: none !important;
-  border-radius: 999px !important;
-  margin: 2px 1px !important;
-  -natural-hpadding: 6px !important;
+  border-radius: 0 !important;
+  margin: 0 1px !important;
+  color: rgba(236, 242, 250, 0.90) !important;
+  transition-duration: 150ms;
 }
-#panelRight .panel-button:hover,
-#panelRight .panel-button:active,
-#panelRight .panel-button:checked {
-  background-color: rgba(255, 255, 255, 0.10) !important;
+#panelLeft .panel-button#panelActivities {
+  -natural-hpadding: 10px !important;
+  margin: 0 !important;
+}
+#panelCenter .panel-button.clock-display {
+  margin: 0 !important;
+}
+#panelCenter .panel-button .clock {
+  padding: 0 10px !important;
+  margin: 0 !important;
+}
+#panelRight .panel-button {
+  -natural-hpadding: 7px !important;
+}
+/* Unified pale-white hover and active/checked states */
+#panelLeft .panel-button:hover,
+#panelCenter .panel-button:hover,
+#panelRight .panel-button:hover {
+  background-color: transparent !important;
+  border: none !important;
+  color: #ffffff !important;
+  box-shadow: inset 0 -2px 0 0 rgba(248, 250, 252, 0.56) !important;
+}
+#panelCenter .panel-button:hover .clock,
+#panelCenter .panel-button:active .clock,
+#panelCenter .panel-button:checked .clock {
+  background-color: transparent !important;
   border: none !important;
   box-shadow: none !important;
+  color: #ffffff !important;
 }
-/* Translucent inner controls inside Liquid Glass Quick Settings & Popovers */
+#panelLeft .panel-button:active,
+#panelLeft .panel-button:checked,
+#panelCenter .panel-button:active,
+#panelCenter .panel-button:checked,
+#panelRight .panel-button:active,
+#panelRight .panel-button:checked {
+  background-color: transparent !important;
+  border: none !important;
+  color: #ffffff !important;
+  text-shadow: 0 0 8px rgba(255, 255, 255, 0.34) !important;
+  box-shadow: inset 0 -2px 0 0 rgba(255, 255, 255, 0.88) !important;
+}
+/* Suppress static underline when topbar-liquid-crystal Cairo flowing underline overlay is active */
+#panel.topbar-flow-ready #panelLeft .panel-button:hover,
+#panel.topbar-flow-ready #panelLeft .panel-button:active,
+#panel.topbar-flow-ready #panelLeft .panel-button:checked,
+#panel.topbar-flow-ready #panelCenter .panel-button:hover,
+#panel.topbar-flow-ready #panelCenter .panel-button:active,
+#panel.topbar-flow-ready #panelCenter .panel-button:checked,
+#panel.topbar-flow-ready #panelRight .panel-button:hover,
+#panel.topbar-flow-ready #panelRight .panel-button:active,
+#panel.topbar-flow-ready #panelRight .panel-button:checked {
+  box-shadow: none !important;
+}
+/* Preserve GNOME screen-sharing and screen-recording privacy warning pills */
+#panel .panel-button.screen-sharing-indicator {
+  background-color: rgba(205, 147, 9, 0.88) !important;
+  border-radius: 999px !important;
+  margin: 3px 2px !important;
+  box-shadow: none !important;
+}
+#panel .panel-button.screen-sharing-indicator:hover {
+  background-color: rgba(217, 158, 16, 0.96) !important;
+  box-shadow: none !important;
+}
+#panel .panel-button.screen-recording-indicator {
+  background-color: rgba(192, 28, 40, 0.88) !important;
+  border-radius: 999px !important;
+  margin: 3px 2px !important;
+  box-shadow: none !important;
+}
+#panel .panel-button.screen-recording-indicator:hover {
+  background-color: rgba(212, 38, 50, 0.96) !important;
+  box-shadow: none !important;
+}
+/* Unblurred dark fallback when Blur my Shell is disabled (no !important; BMS weight-9 dark rules override when active) */
 .popup-menu-content {
-  background-color: rgba(18, 22, 34, 0.28) !important;
-  border: 1px solid rgba(255, 255, 255, 0.24) !important;
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22), 0 14px 32px rgba(0, 0, 0, 0.36) !important;
+  background-color: rgba(14, 18, 28, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
 }
+/* Recessed dark glass wells for Calendar sections (not styled by BMS .bms-popup-surface-dark) */
+.bms-popup-surface-dark .calendar,
+.bms-popup-surface-dark .events-button,
+.bms-popup-surface-dark .world-clocks-button,
+.bms-popup-surface-dark .weather-button {
+  background-color: rgba(8, 12, 22, 0.32) !important;
+  border: 1px solid rgba(255, 255, 255, 0.09) !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.08) !important;
+}
+.bms-popup-surface-dark .events-button:hover,
+.bms-popup-surface-dark .world-clocks-button:hover,
+.bms-popup-surface-dark .weather-button:hover {
+  background-color: rgba(255, 255, 255, 0.12) !important;
+}
+/* Glass-on-glass inner controls inside Quick Settings & Popovers */
 .quick-toggle,
 .quick-menu-toggle .quick-toggle,
 .quick-toggle-has-menu .quick-toggle,
 .quick-toggle-has-menu .quick-toggle-menu-button,
 .quick-settings .icon-button {
   background-color: rgba(255, 255, 255, 0.10) !important;
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.14) !important;
+  color: #f8fafc !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.15) !important;
 }
 .quick-toggle:hover,
+.quick-menu-toggle .quick-toggle:hover,
 .quick-toggle-has-menu .quick-toggle:hover,
 .quick-toggle-has-menu .quick-toggle-menu-button:hover,
 .quick-settings .icon-button:hover {
-  background-color: rgba(255, 255, 255, 0.18) !important;
+  background-color: rgba(255, 255, 255, 0.17) !important;
+}
+.quick-settings .quick-slider .icon-button {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.quick-settings .quick-slider .icon-button:hover {
+  background-color: rgba(255, 255, 255, 0.12) !important;
 }
 .quick-toggle:checked,
 .quick-menu-toggle .quick-toggle:checked,
 .quick-toggle-has-menu .quick-toggle:checked,
 .quick-toggle-has-menu .quick-toggle-menu-button:checked {
-  background-color: rgba(56, 189, 248, 0.78) !important;
-  color: #08111f !important;
+  background-color: rgba(56, 189, 248, 0.86) !important;
+  color: #061322 !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.32) !important;
 }
-/* High-contrast Kimpanel candidate popup on dark Liquid Glass */
+.quick-toggle:checked:hover,
+.quick-menu-toggle .quick-toggle:checked:hover,
+.quick-toggle-has-menu .quick-toggle:checked:hover,
+.quick-toggle-has-menu .quick-toggle-menu-button:checked:hover {
+  background-color: rgba(94, 204, 251, 0.92) !important;
+  color: #061322 !important;
+}
+.slider,
+.level,
+.osd-window .level {
+  -barlevel-background-color: rgba(255, 255, 255, 0.22) !important;
+  -barlevel-active-background-color: #38bdf8 !important;
+  color: #ffffff !important;
+}
+/* High-contrast Kimpanel CJK candidate popup on Prism Liquid Glass */
 .popup-menu-content.kimpanel-popup-content {
+  padding: 5px;
+  background-color: rgba(14, 18, 28, 0.88);
+  border-radius: 17px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.38);
+  color: #f8fafc;
+}
+.bms-popup-blurred.popup-menu-content.kimpanel-popup-content {
   padding: 5px !important;
-  background-color: rgba(18, 22, 34, 0.34) !important;
+  background-color: rgba(10, 14, 22, 0.16) !important;
   border-radius: 17px !important;
-  border: 1px solid rgba(255, 255, 255, 0.24) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
   color: #f8fafc !important;
 }
 .kimpanel-label {
   font-family: 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif !important;
   font-weight: 500 !important;
-  color: #7dd3fc !important;
+  color: #bae6fd !important;
   padding: 4px 8px !important;
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item {
@@ -109,23 +230,28 @@
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:hover {
   border-radius: 12px !important;
-  background-color: rgba(255, 255, 255, 0.14) !important;
+  background-color: rgba(255, 255, 255, 0.15) !important;
   box-shadow: none !important;
   color: #ffffff !important;
 }
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:active,
 .popup-menu-item.kimpanel-label.kimpanel-candidate-item:active:hover {
   border-radius: 12px !important;
-  background-color: rgba(37, 99, 235, 0.95) !important;
+  background-color: rgba(37, 99, 235, 0.94) !important;
   color: #ffffff !important;
   font-weight: 600 !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22) !important;
 }
-/* Let Blur my Shell's 3D Liquid Glass refraction shine cleanly on bottom floating Dock */
+/* Smoked fallback on bottom floating Dock (BMS .dark-dash/.borderless-dash weight-9 yields pure Prism Liquid when active) */
 #dashtodockContainer #dash .dash-background,
 #dashtodockContainer.bottom #dash .dash-background {
-  background-color: rgba(24, 34, 58, 0.14) !important;
-  border: none !important;
+  background-color: rgba(14, 18, 28, 0.78);
+  border: none;
   border-radius: 24px !important;
-  box-shadow: none !important;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.16);
+}
+.dash-label {
+  background-color: rgba(14, 18, 28, 0.84) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 6px 16px 0 rgba(0, 0, 0, 0.32) !important;
 }

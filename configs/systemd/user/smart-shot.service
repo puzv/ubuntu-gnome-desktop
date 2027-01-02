@@ -1,0 +1,17 @@
+[Unit]
+Description=SmartShot Resident GTK4 Screenshot & Annotation Overlay
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=GSK_RENDERER=opengl
+Environment=GSK_DEBUG=full-redraw
+ExecStart=%h/.local/bin/smart-shot --daemon
+Restart=on-failure
+RestartSec=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

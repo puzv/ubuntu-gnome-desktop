@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""SmartShot CLI entrypoint (resident daemon or standalone preview mode)."""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+from pathlib import Path
+
+
+def _bootstrap_import_path() -> None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "lib",  # Repo layout: scripts/lib/smart_shot
+        Path.home() / ".local" / "lib",  # Installed layout: ~/.local/lib/smart_shot
+    ]
+    for cand in candidates:
+        if (cand / "smart_shot" / "__init__.py").is_file():
+            s = str(cand)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            return
+
+
+def main(argv: list[str] | None = None) -> int:
+    _bootstrap_import_path()
+
+    parser = argparse.ArgumentParser(description="SmartShot GTK4 screenshot & annotation overlay")
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run as a resident background service listening on the private Unix socket.",
+    )
+    parser.add_argument(
+        "--preview",
+        type=Path,
+        default=None,
+        help="Open a local PNG file directly in the overlay for interactive testing.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.preview is None and not args.daemon:
+        args.daemon = True
+
+    if args.preview is not None and not args.preview.is_file():
+        print(f"Error: preview image not found: {args.preview}", file=sys.stderr)
+        return 1
+
+    # Import smart_shot.overlay before gi.repository so ensure_gsk_env() sets
+    # GSK_RENDERER=opengl and GSK_DEBUG=full-redraw prior to GTK/GSK startup.
+    from smart_shot.overlay import SmartShotApplication, ensure_gsk_env
+
+    ensure_gsk_env()
+    from gi.repository import GLib
+
+    app = SmartShotApplication(
+        daemon_mode=(args.preview is None),
+        preview_image=args.preview.resolve() if args.preview is not None else None,
+    )
+
+    def _handle_sig(_signum=None, _frame=None) -> bool:
+        app.quit()
+        return False
+
+    try:
+        from gi.repository import GLibUnix
+
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _handle_sig)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _handle_sig)
+    except (ImportError, AttributeError):
+        signal.signal(signal.SIGINT, lambda *_: app.quit())
+        signal.signal(signal.SIGTERM, lambda *_: app.quit())
+
+    return int(app.run([]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
